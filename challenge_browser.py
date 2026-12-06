@@ -146,6 +146,7 @@ class ChallengeBrowser:
         self._started = False
         self._closed = False
         self._thread = None
+        self._xvfb_proc = None
         self.pages_fetched = 0
 
     # -- lifecycle ---------------------------------------------------------
@@ -186,8 +187,13 @@ class ChallengeBrowser:
                 time.sleep(0.1)
             try:
                 proc.terminate()
+                proc.wait(timeout=3)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
         return None, None
 
     def _run(self):
@@ -202,10 +208,16 @@ class ChallengeBrowser:
                 # runs in session 0, so nothing reaches anyone's desktop.
                 env = None
                 args.append('--window-position=-2400,-2400')
+            elif sys.platform == 'darwin':
+                # macOS uses Cocoa (not X11/Xvfb). Run headed off-screen so
+                # _start_xvfb() is not invoked on stock macOS.
+                env = None
+                args.append('--window-position=-2400,-2400')
             else:
                 xvfb, display = self._start_xvfb()
                 if not display:
                     raise RuntimeError('Xvfb unavailable - install xvfb for challenge fallback')
+                self._xvfb_proc = xvfb
                 env = dict(os.environ)
                 env['DISPLAY'] = display
             pw = sync_playwright().start()
@@ -335,3 +347,18 @@ class ChallengeBrowser:
             except Exception:
                 pass
             self._thread.join(timeout=15)
+        if self._xvfb_proc is not None:
+            try:
+                if self._xvfb_proc.poll() is None:
+                    self._xvfb_proc.terminate()
+                    self._xvfb_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._xvfb_proc.kill()
+                except Exception:
+                    pass
+            self._xvfb_proc = None
+
+    def cleanup(self):
+        """Alias for close() to cleanly terminate Chrome and Xvfb processes."""
+        self.close()

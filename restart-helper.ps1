@@ -65,15 +65,25 @@ for ($i = 0; $i -lt 20; $i++) {
 }
 
 # 3. Start + verify, retrying so a transient bind failure never bricks it.
+$portFile = Join-Path $env:USERPROFILE '.site-crawler-crawls\.agent-port'
 $ok = $false
 for ($attempt = 1; $attempt -le 5 -and -not $ok; $attempt++) {
     Log ("start attempt " + $attempt)
     Start-Process -FilePath $pyw -ArgumentList ('"' + $appPy + '"') -WorkingDirectory $root -WindowStyle Hidden | Out-Null
     for ($j = 0; $j -lt 12; $j++) {
         Start-Sleep -Milliseconds 700
+        $checkPort = $Port
+        if (Test-Path $portFile) {
+            try {
+                $rawPort = (Get-Content -LiteralPath $portFile -Raw -ErrorAction SilentlyContinue).Trim()
+                if ($rawPort -match '^\d+$' -and [int]$rawPort -ge 1 -and [int]$rawPort -le 65535) {
+                    $checkPort = [int]$rawPort
+                }
+            } catch {}
+        }
         try {
-            $r = Invoke-WebRequest ('http://localhost:' + $Port + '/version') -UseBasicParsing -TimeoutSec 3
-            if ($r.StatusCode -eq 200) { $ok = $true; break }
+            $r = Invoke-WebRequest ('http://127.0.0.1:' + $checkPort + '/version') -UseBasicParsing -TimeoutSec 3
+            if ($r.StatusCode -eq 200) { $ok = $true; Log ('app is live on port ' + $checkPort); break }
         } catch {}
     }
     if (-not $ok) { Stop-Port }   # clear the failed attempt before retrying

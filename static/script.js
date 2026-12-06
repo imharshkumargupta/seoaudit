@@ -15,6 +15,9 @@ window.clearBusy = function(key) {
   window._activeProcesses.delete(key);
 };
 window.addEventListener('beforeunload', function(e) {
+  if (typeof _oscBroadcast === 'function' && crawlerCrawlId) {
+    _oscBroadcast({ type: 'crawl_finished', tabId: _oscTabId, crawlId: crawlerCrawlId });
+  }
   if (window._activeProcesses && window._activeProcesses.size > 0) {
     const msg = 'A process is still running. Leaving now will stop it midway.';
     e.preventDefault();
@@ -23,12 +26,279 @@ window.addEventListener('beforeunload', function(e) {
   }
 });
 
+// ─── Local Agent Bridge, Pairing & Multi-Tab Sync ───────────────────
+const _OSC_PAIR_STORAGE_KEY = 'osc_agent_pairing_v1';
+const _OSC_PROBE_PORTS = [5002, 5003, 5004, 5005, 5052];
+let _oscAgentPort = (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.port
+  ? (Number(location.port) || 5002)
+  : 5002;
+let _oscAgentToken = '';
+let _oscAgentStatus = 'connecting';
+let AGENT_BASE_URL = `http://127.0.0.1:${_oscAgentPort}`;
+
+function _oscSetAgentConfig(port, token, persist = true) {
+  const p = Number(port);
+  if (p > 0 && p <= 65535) _oscAgentPort = p;
+  if (token !== undefined && token !== null) _oscAgentToken = String(token).trim();
+  AGENT_BASE_URL = `http://127.0.0.1:${_oscAgentPort}`;
+  if (persist) {
+    try {
+      localStorage.setItem(_OSC_PAIR_STORAGE_KEY, JSON.stringify({ port: _oscAgentPort, token: _oscAgentToken }));
+    } catch {}
+  }
+}
+
+function _oscParsePairHash(raw) {
+  if (!raw) return null;
+  const m = String(raw).match(/(?:^|[#?&])pair=(\d+):([^&\s]+)/);
+  if (!m) return null;
+  const port = Number(m[1]);
+  if (!port || port < 1 || port > 65535) return null;
+  let token = m[2];
+  try { token = decodeURIComponent(token); } catch {}
+  return { port, token };
+}
+
+function _oscUpdateStatusUI(state, detail) {
+  _oscAgentStatus = state;
+  const dot = document.getElementById('agent-status-dot');
+  const lbl = document.getElementById('agent-status-label');
+  const msg = document.getElementById('agent-pair-status-msg');
+  const colors = {
+    connected: '#22c55e',
+    auth_required: '#f59e0b',
+    offline: '#ef4444',
+    connecting: '#94a3b8',
+  };
+  const labels = {
+    connected: `Agent :${_oscAgentPort}`,
+    auth_required: 'Pair required',
+    offline: 'Agent offline',
+    connecting: 'Connecting…',
+  };
+  if (dot) dot.style.background = colors[state] || '#94a3b8';
+  if (lbl) lbl.textContent = labels[state] || state;
+  if (msg) {
+    if (detail) msg.textContent = detail;
+    else if (state === 'connected') msg.textContent = `Connected to ${AGENT_BASE_URL}`;
+    else if (state === 'auth_required') msg.textContent = `Agent reachable at ${AGENT_BASE_URL}, but a valid pairing token is required.`;
+    else if (state === 'offline') msg.textContent = `No local agent responded on ${AGENT_BASE_URL}. Start the crawler locally and click Auto-detect or Connect.`;
+    else msg.textContent = 'Checking local agent…';
+  }
+}
+
+async function agentFetch(path, opts) {
+  opts = opts || {};
+  const url = (typeof path === 'string' && (path.startsWith('http://') || path.startsWith('https://')))
+    ? path
+    : AGENT_BASE_URL + (String(path || '').startsWith('/') ? path : '/' + path);
+  const headers = new Headers(opts.headers || {});
+  if (_oscAgentToken && !headers.has('X-OSC-Token')) {
+    headers.set('X-OSC-Token', _oscAgentToken);
+  }
+  const resp = await fetch(url, { ...opts, headers });
+  if (resp.status === 401 || resp.status === 403) {
+    _oscUpdateStatusUI('auth_required');
+  }
+  return resp;
+}
+window.agentFetch = agentFetch;
+
+function openAgentPairModal() {
+  const modal = document.getElementById('agent-pair-modal');
+  if (!modal) return;
+  const pEl = document.getElementById('agent-pair-port');
+  const tEl = document.getElementById('agent-pair-token');
+  const uEl = document.getElementById('agent-pair-uri');
+  if (pEl) pEl.value = String(_oscAgentPort || 5002);
+  if (tEl) tEl.value = _oscAgentToken || '';
+  if (uEl) uEl.value = '';
+  _oscUpdateStatusUI(_oscAgentStatus);
+  modal.style.display = 'flex';
+}
+window.openAgentPairModal = openAgentPairModal;
+
+function closeAgentPairModal() {
+  const modal = document.getElementById('agent-pair-modal');
+  if (modal) modal.style.display = 'none';
+}
+window.closeAgentPairModal = closeAgentPairModal;
+
+function parseAgentPairInput(val) {
+  const parsed = _oscParsePairHash(val);
+  if (!parsed) return;
+  const pEl = document.getElementById('agent-pair-port');
+  const tEl = document.getElementById('agent-pair-token');
+  if (pEl) pEl.value = String(parsed.port);
+  if (tEl) tEl.value = parsed.token;
+}
+window.parseAgentPairInput = parseAgentPairInput;
+
+async function _oscVerifyAgentConnection(opts) {
+  opts = opts || {};
+  try {
+    const r = await agentFetch('/version', { cache: 'no-store' });
+    if (r.status === 401 || r.status === 403) {
+      _oscUpdateStatusUI('auth_required');
+      if (opts.promptOnFail) openAgentPairModal();
+      return false;
+    }
+    if (!r.ok) {
+      _oscUpdateStatusUI('offline');
+      return false;
+    }
+    const d = await r.json();
+    _oscUpdateStatusUI('connected', `Connected to ${AGENT_BASE_URL}${d.sha ? ' (build ' + d.sha + ')' : ''}`);
+    if (typeof window.scCheckBuildVersion === 'function' && d.sha) {
+      window.scCheckBuildVersion(d.sha);
+    }
+    if (typeof crawlerFetchRobots === 'function') {
+      const inp = document.getElementById('crawler-url');
+      if (inp && inp.value && inp.value.trim()) crawlerFetchRobots();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function probeLocalAgent(fromUser) {
+  _oscUpdateStatusUI('connecting', 'Probing local ports 5002–5005, 5052…');
+  const candidates = [];
+  if ((location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.port) {
+    candidates.push(Number(location.port));
+  }
+  for (const p of _OSC_PROBE_PORTS) {
+    if (!candidates.includes(p)) candidates.push(p);
+  }
+  for (const port of candidates) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1200);
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: ctrl.signal, cache: 'no-store' });
+      clearTimeout(timer);
+      if (r.ok) {
+        _oscSetAgentConfig(port, _oscAgentToken, true);
+        const pEl = document.getElementById('agent-pair-port');
+        if (pEl) pEl.value = String(port);
+        const authed = await _oscVerifyAgentConnection({ promptOnFail: true });
+        if (authed && fromUser && typeof showToast === 'function') {
+          showToast(`Connected to local agent on port ${port}`, 'success');
+        }
+        return true;
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+  _oscUpdateStatusUI('offline');
+  if (fromUser || !_oscAgentToken) {
+    openAgentPairModal();
+  }
+  return false;
+}
+window.probeLocalAgent = probeLocalAgent;
+
+async function saveAgentPairing() {
+  const pEl = document.getElementById('agent-pair-port');
+  const tEl = document.getElementById('agent-pair-token');
+  const port = Number((pEl && pEl.value) || 5002);
+  const token = (tEl && tEl.value || '').trim();
+  if (!port || port < 1 || port > 65535) {
+    if (typeof showToast === 'function') showToast('Enter a valid port (1–65535)', 'error');
+    return;
+  }
+  _oscSetAgentConfig(port, token, true);
+  _oscBroadcast({ type: 'pairing_updated', tabId: _oscTabId });
+  _oscUpdateStatusUI('connecting');
+  const ok = await _oscVerifyAgentConnection({ promptOnFail: false });
+  if (ok) {
+    closeAgentPairModal();
+    if (typeof showToast === 'function') showToast(`Paired with local agent on :${port}`, 'success');
+  } else {
+    if (_oscAgentStatus !== 'auth_required') _oscUpdateStatusUI('offline');
+  }
+}
+window.saveAgentPairing = saveAgentPairing;
+
+function clearAgentPairing() {
+  try { localStorage.removeItem(_OSC_PAIR_STORAGE_KEY); } catch {}
+  _oscAgentToken = '';
+  const tEl = document.getElementById('agent-pair-token');
+  const uEl = document.getElementById('agent-pair-uri');
+  if (tEl) tEl.value = '';
+  if (uEl) uEl.value = '';
+  _oscUpdateStatusUI('offline', 'Pairing cleared. Enter port/token or click Auto-detect.');
+}
+window.clearAgentPairing = clearAgentPairing;
+
+// Multi-tab coordination via BroadcastChannel
+const _oscTabId = Math.random().toString(36).slice(2, 10);
+const _oscChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('osc_sync') : null;
+let _oscOtherTabCrawl = null;
+
+function _oscBroadcast(msg) {
+  if (!_oscChannel) return;
+  try { _oscChannel.postMessage(msg); } catch {}
+}
+
+if (_oscChannel) {
+  _oscChannel.onmessage = function(ev) {
+    const msg = ev && ev.data;
+    if (!msg || msg.tabId === _oscTabId) return;
+    if (msg.type === 'crawl_started') {
+      _oscOtherTabCrawl = { tabId: msg.tabId, crawlId: msg.crawlId || null, url: msg.url || '', startedAt: msg.ts || Date.now() };
+    } else if (msg.type === 'crawl_finished') {
+      if (_oscOtherTabCrawl && _oscOtherTabCrawl.tabId === msg.tabId) _oscOtherTabCrawl = null;
+    } else if (msg.type === 'crawl_ping') {
+      if (crawlerCrawlId) {
+        const u = (document.getElementById('crawler-url')?.value || '').trim();
+        _oscBroadcast({ type: 'crawl_pong', tabId: _oscTabId, crawlId: crawlerCrawlId, url: u, ts: crawlerStart || Date.now() });
+      }
+    } else if (msg.type === 'crawl_pong') {
+      _oscOtherTabCrawl = { tabId: msg.tabId, crawlId: msg.crawlId || null, url: msg.url || '', startedAt: msg.ts || Date.now() };
+    } else if (msg.type === 'pairing_updated') {
+      try {
+        const saved = JSON.parse(localStorage.getItem(_OSC_PAIR_STORAGE_KEY) || 'null');
+        if (saved && saved.port) {
+          _oscSetAgentConfig(saved.port, saved.token || '', false);
+          _oscVerifyAgentConnection();
+        }
+      } catch {}
+    }
+  };
+  _oscBroadcast({ type: 'crawl_ping', tabId: _oscTabId });
+}
+
+(async function _oscBootAgent() {
+  const fromHash = _oscParsePairHash(location.hash);
+  if (fromHash) {
+    _oscSetAgentConfig(fromHash.port, fromHash.token, true);
+    try { history.replaceState(null, '', location.pathname + location.search); } catch {}
+    _oscBroadcast({ type: 'pairing_updated', tabId: _oscTabId });
+    const ok = await _oscVerifyAgentConnection({ promptOnFail: true });
+    if (!ok && _oscAgentStatus !== 'auth_required') await probeLocalAgent(false);
+    return;
+  }
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(_OSC_PAIR_STORAGE_KEY) || 'null'); } catch {}
+  if (stored && stored.port) {
+    _oscSetAgentConfig(stored.port, stored.token || '', false);
+    const ok = await _oscVerifyAgentConnection({ promptOnFail: true });
+    if (!ok && _oscAgentStatus !== 'auth_required') await probeLocalAgent(false);
+    return;
+  }
+  await probeLocalAgent(false);
+})();
+
 let crawlerAbort = null;
 let crawlerTimer = null;
 let crawlerStart = 0;
 let crawlerResults = [];
 let crawlerInlinks = {}; // target URL -> [{source, anchor, placement}]
 let crawlerCrawlId = null;
+let crawlerDataCrawlId = null;
+let crawlerLastSeq = 0;
 let dockUrl = null;
 
 // crawlerInlinks is keyed by whichever URL form the linker emitted (with or
@@ -946,6 +1216,8 @@ let crawlerLastCrawlId = null;
 // carry over, so a new crawl could show the previous site's findings until
 // its own arrived, and a loaded crawl kept the old site's sitemap tabs.
 function _scResetPerCrawlState() {
+  crawlerDataCrawlId = null;
+  crawlerLastSeq = 0;
   _scSummaryShowAllOn = false;
   window.crawlerReports = null;
   _scBotGen++;
@@ -1209,10 +1481,15 @@ function startCrawl(opts) {
   const resumeFromId = opts.resumeFromId || null;
   const url = document.getElementById('crawler-url').value.trim();
   if (!url) { document.getElementById('crawler-url').focus(); return; }
+  if (_oscOtherTabCrawl && (Date.now() - (_oscOtherTabCrawl.startedAt || 0) < 2 * 3600 * 1000)) {
+    showToast(`Another tab is already crawling ${_oscOtherTabCrawl.url || 'a site'}. Stop it there before starting a new crawl.`, 'warn');
+    return;
+  }
 
   crawlerAbort = new AbortController();
   markBusy('site-crawler', resumeFromId ? `Resuming crawl of ${url}` : `Crawling ${url}`);
   crawlerStart = Date.now();
+  _oscBroadcast({ type: 'crawl_started', tabId: _oscTabId, crawlId: resumeFromId || null, url, ts: crawlerStart });
   if (!resumeFromId) {
     crawlerResults = [];
     crawlerInlinks = {};
@@ -1271,7 +1548,7 @@ function startCrawl(opts) {
   };
   if (resumeFromId) reqBody.resume_crawl_id = resumeFromId;
 
-  fetch('/crawl', {
+  agentFetch('/crawl', {
     method: 'POST',
     signal: crawlerAbort.signal,
     headers: { 'Content-Type': 'application/json' },
@@ -1293,6 +1570,7 @@ function startCrawl(opts) {
           try {
             const p = JSON.parse(data);
             if (p.type === 'page') {
+              if (typeof p.seq === 'number' && p.seq > crawlerLastSeq) crawlerLastSeq = p.seq;
               crawlerResults.push(p.data);
               if (matchesCategory(p.data, activeCategory)) renderRow(p.data);
               // Build inlinks map client-side
@@ -1353,7 +1631,11 @@ function startCrawl(opts) {
               // preview in the URL filters panel instead.
             } else if (p.type === 'start') {
               crawlerCrawlId = p.crawl_id || null;
-              if (crawlerCrawlId) crawlerLastCrawlId = crawlerCrawlId;
+              if (crawlerCrawlId) {
+                crawlerLastCrawlId = crawlerCrawlId;
+                crawlerDataCrawlId = crawlerCrawlId;
+                _oscBroadcast({ type: 'crawl_started', tabId: _oscTabId, crawlId: crawlerCrawlId, url, ts: crawlerStart });
+              }
               const applyBtn = document.getElementById('crawler-apply-rules');
               if (applyBtn) applyBtn.disabled = !crawlerCrawlId;
             } else if (p.type === 'resumed') {
@@ -1426,12 +1708,97 @@ function startCrawl(opts) {
     return pump();
   }).catch(e => {
     if (e.name !== 'AbortError') {
+      if (crawlerCrawlId) {
+        showToast('Stream interrupted — syncing deltas from local agent…', 'warn');
+        syncCrawlChanges(crawlerCrawlId, crawlerLastSeq).then(ok => {
+          if (!ok) {
+            console.error(e);
+            crawlerShowErrorBanner(e && e.message || 'Unknown error', url);
+            crawlFinished();
+          }
+        });
+        return;
+      }
       console.error(e);
       crawlerShowErrorBanner(e && e.message || 'Unknown error', url);
     }
     crawlFinished();
   });
 }
+
+async function syncCrawlChanges(crawlId, sinceSeq) {
+  if (!crawlId) return false;
+  try {
+    const resp = await agentFetch(`/crawl/${encodeURIComponent(crawlId)}/changes?since=${encodeURIComponent(sinceSeq || 0)}`);
+    if (!resp.ok) return false;
+    const d = await resp.json();
+    const existingByUrl = new Map();
+    for (let i = 0; i < crawlerResults.length; i++) {
+      if (crawlerResults[i] && crawlerResults[i].url) existingByUrl.set(crawlerResults[i].url, i);
+    }
+    for (const row of (d.rows || [])) {
+      if (!row || !row.url) continue;
+      const idx = existingByUrl.get(row.url);
+      if (idx !== undefined) {
+        crawlerResults[idx] = row;
+      } else {
+        existingByUrl.set(row.url, crawlerResults.length);
+        crawlerResults.push(row);
+        if (matchesCategory(row, activeCategory)) renderRow(row);
+      }
+      const src = row.url;
+      for (const entry of (row.internal_link_urls || [])) {
+        const target = Array.isArray(entry) ? entry[0] : entry;
+        const anchor = Array.isArray(entry) ? (entry[1] || '') : '';
+        const placement = Array.isArray(entry) ? (entry[2] || '') : '';
+        if (!target) continue;
+        const bucket = crawlerInlinks[target] || (crawlerInlinks[target] = []);
+        if (!bucket.some(e => e.source === src && e.anchor === anchor)) {
+          bucket.push({ source: src, anchor, placement });
+        }
+      }
+    }
+    if (d.inlinks && typeof d.inlinks === 'object') {
+      for (const target of Object.keys(d.inlinks)) {
+        const bucket = crawlerInlinks[target] || (crawlerInlinks[target] = []);
+        for (const e of (d.inlinks[target] || [])) {
+          if (!bucket.some(x => x.source === e.source && x.anchor === e.anchor)) bucket.push(e);
+        }
+      }
+    }
+    if (d.late_issues && typeof d.late_issues === 'object') {
+      const _lnorm = (u) => (u || '').replace(/\/$/, '');
+      const _lrows = new Map();
+      for (const r of crawlerResults) {
+        if (r.redirect_only) { if (!_lrows.has(_lnorm(r.url))) _lrows.set(_lnorm(r.url), r); continue; }
+        _lrows.set(_lnorm(r.url), r);
+        if (r.original_url) _lrows.set(_lnorm(r.original_url), r);
+      }
+      for (const _u of Object.keys(d.late_issues)) {
+        const _row = _lrows.get(_lnorm(_u));
+        if (!_row) continue;
+        _row.issues = _row.issues || [];
+        for (const _i of d.late_issues[_u]) {
+          if (!_row.issues.includes(_i)) _row.issues.push(_i);
+        }
+      }
+    }
+    if (d.reports && typeof d.reports === 'object') window.crawlerReports = d.reports;
+    if (typeof d.cursor === 'number' && d.cursor > crawlerLastSeq) crawlerLastSeq = d.cursor;
+    const csCrawled = document.getElementById('cs-crawled');
+    if (csCrawled) csCrawled.textContent = String(crawlerResults.length);
+    if (typeof updateCounts === 'function') updateCounts();
+    if (d.status === 'running' && crawlerCrawlId === crawlId && !(crawlerAbort && crawlerAbort.signal.aborted)) {
+      setTimeout(() => syncCrawlChanges(crawlId, crawlerLastSeq), 1500);
+    } else if (d.status === 'completed' || d.status === 'stopped') {
+      crawlFinished();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+window.syncCrawlChanges = syncCrawlChanges;
 
 function crawlerShowErrorBanner(reason, url) {
   const banner = document.getElementById('crawler-error-banner');
@@ -1507,7 +1874,7 @@ function crawlerContinueCrawl(bump) {
   if (!crawlerCrawlId) return;
   ['crawler-limit-continue-btn','crawler-limit-continue-1k-btn','crawler-limit-finalize-btn']
     .forEach(id => { const b = document.getElementById(id); if (b) b.disabled = true; });
-  fetch('/crawl/continue', {
+  agentFetch('/crawl/continue', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ crawl_id: crawlerCrawlId, action: 'continue', bump: bump || 500 }),
@@ -1522,7 +1889,7 @@ function crawlerFinalizeCrawl() {
   if (!crawlerCrawlId) return;
   ['crawler-limit-continue-btn','crawler-limit-continue-1k-btn','crawler-limit-finalize-btn']
     .forEach(id => { const b = document.getElementById(id); if (b) b.disabled = true; });
-  fetch('/crawl/continue', {
+  agentFetch('/crawl/continue', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ crawl_id: crawlerCrawlId, action: 'finalize' }),
@@ -1595,7 +1962,7 @@ function crawlerExcludeFromQueue(url) {
     applyCrawlRules();
   } else {
     const includePatterns = (document.getElementById('crawler-include')?.value || '').trim();
-    fetch('/crawl/update-rules', {
+    agentFetch('/crawl/update-rules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ crawl_id: crawlerCrawlId, include_patterns: includePatterns, exclude_patterns: excludeBox.value })
@@ -2047,10 +2414,12 @@ window.analyseSitemap = async function(opts) {
   try { domain = new URL(crawlerResults[0].url).origin; }
   catch { _smSetStatus('prompt', { reason: 'Could not detect domain from crawl results.' }); return; }
   _smSetStatus('loading');
-  const body = { domain, results: crawlerResults, inlinks: crawlerInlinks || {} };
+  const body = crawlerDataCrawlId
+    ? { crawl_id: crawlerDataCrawlId, domain }
+    : { domain, results: crawlerResults, inlinks: crawlerInlinks || {} };
   if (opts && opts.sitemap_url) body.sitemap_url = opts.sitemap_url;
   try {
-    const r = await fetch('/sitemap-analyse', {
+    const r = await agentFetch('/sitemap-analyse', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),
@@ -3808,20 +4177,25 @@ window.runNearDupAnalysis = async function() {
   if (!isFinite(threshold)) threshold = 90;
   threshold = Math.max(50, Math.min(99, threshold)) / 100;
   const excludeSelectors = (excludeEl && excludeEl.value) || '';
-  const pages = (crawlerResults || [])
-    .filter(r => r && r.body_text && !r.error)
-    .map(r => ({
-      url: r.url,
-      body_text: r.body_text,
-      canonical: r.canonical || '',
-      indexable: r.indexable !== false,
-    }));
-  if (!pages.length) return;
+  const pages = crawlerDataCrawlId
+    ? []
+    : (crawlerResults || [])
+        .filter(r => r && r.body_text && !r.error)
+        .map(r => ({
+          url: r.url,
+          body_text: r.body_text,
+          canonical: r.canonical || '',
+          indexable: r.indexable !== false,
+        }));
+  if (!crawlerDataCrawlId && !pages.length) return;
+  const ndBody = crawlerDataCrawlId
+    ? { crawl_id: crawlerDataCrawlId, threshold, exclude_selectors: excludeSelectors }
+    : { pages, threshold, exclude_selectors: excludeSelectors };
   try {
-    const resp = await fetch('/near-dup-content', {
+    const resp = await agentFetch('/near-dup-content', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pages, threshold, exclude_selectors: excludeSelectors }),
+      body: JSON.stringify(ndBody),
     });
     const data = await resp.json();
     if (!resp.ok || data.error) throw new Error(data.error || 'failed');
@@ -4808,14 +5182,13 @@ async function exportCrawlerXlsx() {
     let domain = '';
     try { domain = new URL(crawlerResults[0].url).hostname.replace(/^www\./, ''); } catch {}
 
-    const resp = await fetch('/export-crawl-xlsx', {
+    const xlsxBody = crawlerDataCrawlId
+      ? { crawl_id: crawlerDataCrawlId, domain, extra_sheets: extraSheets }
+      : { results: crawlerResults, domain, extra_sheets: extraSheets };
+    const resp = await agentFetch('/export-crawl-xlsx', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        results: crawlerResults,
-        domain,
-        extra_sheets: extraSheets,
-      }),
+      body: JSON.stringify(xlsxBody),
     });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const blob = await resp.blob();
@@ -4866,9 +5239,12 @@ async function exportCrawlerSitemap() {
   if (labelSpan) labelSpan.textContent = `Exporting ${eligible.length}…`;
   btn.disabled = true;
   try {
-    const resp = await fetch('/export-crawl-sitemap', {
+    const smExportBody = crawlerDataCrawlId
+      ? { crawl_id: crawlerDataCrawlId, domain }
+      : { results: crawlerResults, domain };
+    const resp = await agentFetch('/export-crawl-sitemap', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ results: crawlerResults, domain })
+      body: JSON.stringify(smExportBody)
     });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const blob = await resp.blob();
@@ -5285,7 +5661,7 @@ function _scAiLoadMcpSetup() {
     : 'Crawl https://example.com with Open SEO Crawler and list the 10 fixes that matter most.';
   if (promptEl.dataset.loaded) return;
   promptEl.value = 'Loading the settings for this computer...';
-  fetch('/mcp-setup').then(r => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))).then(info => {
+  agentFetch('/mcp-setup').then(r => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))).then(info => {
     const q = (a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a);
     const cmd = [info.command, ...(info.args || [])].map(q).join(' ');
     const env = Object.entries(info.env || {});
@@ -5463,18 +5839,23 @@ async function _scRunBotCheck() {
   const sample = Math.max(1, Math.min(parseInt((sizeEl && sizeEl.value) || '10', 10) || 10, 100));
   const speed = document.getElementById('crawler-speed');
   const delay = speed ? parseFloat(speed.value) || 0.4 : 0.4;
-  // The server picks the sample; it only needs these fields.
-  const rows = crawlerResults.map(r => ({ url: r.url, status_code: r.status_code, depth: r.depth,
-    content_type: r.content_type, indexable: r.indexable, redirect_url: r.redirect_url,
-    canonical_kind: r.canonical_kind, body_hash: r.body_hash }));
+  const botBody = crawlerDataCrawlId
+    ? { crawl_id: crawlerDataCrawlId, sample, delay }
+    : {
+        results: crawlerResults.map(r => ({ url: r.url, status_code: r.status_code, depth: r.depth,
+          content_type: r.content_type, indexable: r.indexable, redirect_url: r.redirect_url,
+          canonical_kind: r.canonical_kind, body_hash: r.body_hash })),
+        sample,
+        delay,
+      };
   _scBotStatus('Starting the bot check…');
   if (activeCategory === '__bots') _scRenderBotsPanel();
   let report = null;
   try {
-    const resp = await fetch('/bot-check', {
+    const resp = await agentFetch('/bot-check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ results: rows, sample, delay }),
+      body: JSON.stringify(botBody),
     });
     if (!resp.ok || !resp.body) {
       let msg = 'HTTP ' + resp.status;
@@ -5635,7 +6016,9 @@ function crawlFinished() {
   document.getElementById('crawler-stop-btn').style.display = 'none';
   const applyBtn = document.getElementById('crawler-apply-rules');
   if (applyBtn) applyBtn.disabled = true;
+  const finishedId = crawlerCrawlId;
   crawlerCrawlId = null;
+  _oscBroadcast({ type: 'crawl_finished', tabId: _oscTabId, crawlId: finishedId });
   clearBusy('site-crawler');
   if (typeof crawlerHideLimitBanner === 'function') crawlerHideLimitBanner();
   if (typeof crawlerHideQueuePanel === 'function') crawlerHideQueuePanel();
@@ -5708,7 +6091,7 @@ async function crawlerFetchRobots() {
   _crawlerRobotsLast = origin;
   if (status) status.textContent = 'fetching…';
   try {
-    const r = await fetch('/fetch-robots-txt?url=' + encodeURIComponent(origin));
+    const r = await agentFetch('/fetch-robots-txt?url=' + encodeURIComponent(origin));
     const d = await r.json();
     if (d.error) {
       out.value = '';
@@ -5749,7 +6132,7 @@ function applyCrawlRules() {
   const includePatterns = (document.getElementById('crawler-include')?.value || '').trim();
   const excludePatterns = (document.getElementById('crawler-exclude')?.value || '').trim();
   if (msg) { msg.textContent = 'Applying…'; msg.style.color = ''; }
-  fetch('/crawl/update-rules', {
+  agentFetch('/crawl/update-rules', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ crawl_id: crawlerCrawlId, include_patterns: includePatterns, exclude_patterns: excludePatterns })
@@ -5779,7 +6162,7 @@ function crawlerOnSpeedChange(v) {
   if (_crawlerSpeedPushTimer) clearTimeout(_crawlerSpeedPushTimer);
   _crawlerSpeedPushTimer = setTimeout(() => {
     const msg = document.getElementById('crawler-apply-rules-msg');
-    fetch('/crawl/update-rules', {
+    agentFetch('/crawl/update-rules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ crawl_id: crawlerCrawlId, crawl_delay: parseFloat(v) }),
@@ -5835,7 +6218,7 @@ window.scBulkRecrawlVisible = async function(btn) {
         try { tr.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch {}
       }
       try {
-        const resp = await fetch('/recrawl-url', {
+        const resp = await agentFetch('/recrawl-url', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({ url })
@@ -5901,7 +6284,7 @@ window.scSortTable = function(col) {
 async function scRecrawlUrl(btn, url) {
   if (btn) { btn.style.opacity = '0.35'; btn.disabled = true; }
   try {
-    const resp = await fetch('/recrawl-url', {
+    const resp = await agentFetch('/recrawl-url', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ url })
@@ -6319,10 +6702,13 @@ function saveCurrentCrawl() {
   const defaultName = (crawlerResults[0].url || '').replace(/^https?:\/\//,'').replace(/\/$/,'');
   const name = prompt('Name this crawl:', defaultName);
   if (!name) return;
-  fetch('/crawl/save', {
+  const saveBody = crawlerDataCrawlId
+    ? { crawl_id: crawlerDataCrawlId, name, reports: _scReportsForSave() }
+    : { name, results: crawlerResults, inlinks: crawlerInlinks, reports: _scReportsForSave() };
+  agentFetch('/crawl/save', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ name, results: crawlerResults, inlinks: crawlerInlinks, reports: _scReportsForSave() })
+    body: JSON.stringify(saveBody)
   }).then(r => r.json()).then(d => {
     if (d.error) { showToast('Save failed: ' + d.error, 'error'); return; }
     showToast(`Saved "${d.name}"`, 'success');
@@ -6339,7 +6725,7 @@ function openCrawlLoader(opts) {
   ov.style.display = 'flex';
   document.body.style.overflow = 'hidden';
   const hasCurrent = !!(crawlerResults && crawlerResults.length);
-  fetch('/crawl/list').then(r => r.json()).then(d => {
+  agentFetch('/crawl/list').then(r => r.json()).then(d => {
     const crawls = d.crawls || [];
     if (!crawls.length) {
       body.innerHTML = '<div style="padding:32px;text-align:center;color:var(--text-muted);font-size:13px;">No saved crawls in the last 30 days. Every crawl auto-saves: run one and it will appear here.</div>';
@@ -6477,9 +6863,10 @@ function _scHideSavedCrawlNotice() {
 }
 
 function loadSavedCrawl(file) {
-  fetch('/crawl/load?file=' + encodeURIComponent(file)).then(r => r.json()).then(d => {
+  agentFetch('/crawl/load?file=' + encodeURIComponent(file)).then(r => r.json()).then(d => {
     if (d.error) { showToast('Load failed: ' + d.error, 'error'); return; }
     _scResetPerCrawlState();
+    crawlerDataCrawlId = d.crawl_id || null;
     crawlerResults = d.results || [];
     crawlerInlinks = d.inlinks || {};
     window.crawlerReports = d.reports || {};
@@ -6523,7 +6910,7 @@ function loadSavedCrawl(file) {
 
 function deleteSavedCrawl(file) {
   if (!confirm('Delete this saved crawl?')) return;
-  fetch('/crawl/delete', {
+  agentFetch('/crawl/delete', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ file })
@@ -6546,7 +6933,7 @@ function compareWithCurrent(file, savedName) {
   closeCrawlLoader();
   window._compareActiveTab = 'overview';
   showToast('Comparing…', 'info');
-  fetch('/crawl/compare', {
+  agentFetch('/crawl/compare', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ a_file: file, b_results: crawlerResults })
@@ -6918,6 +7305,7 @@ window._compareToggleIssueDrill = function(idx) {
     // findings, and save this crawl's own objects, so a crawl started in the
     // meantime is not what gets saved.
     const results = crawlerResults, inlinks = crawlerInlinks, reportsAtFinish = window.crawlerReports || {};
+    const autoSaveCrawlId = crawlerDataCrawlId;
     const wait = Promise.all([window._scPostCrawlBotCheck, window._scPostCrawlSitemap, window._scPostCrawlNearDup]
       .map(p => p || Promise.resolve()));
     Promise.race([wait, new Promise(r => setTimeout(r, 300000))]).then(() => {
@@ -6934,10 +7322,13 @@ window._compareToggleIssueDrill = function(idx) {
         String(d.getHours()).padStart(2,'0') + ':' +
         String(d.getMinutes()).padStart(2,'0');
       const name = host ? `${host} - ${stamp}` : `crawl - ${stamp}`;
-      fetch('/crawl/save', {
+      const autoSaveBody = autoSaveCrawlId
+        ? { crawl_id: autoSaveCrawlId, name, reports }
+        : { name, results, inlinks, reports };
+      agentFetch('/crawl/save', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ name, results, inlinks, reports })
+        body: JSON.stringify(autoSaveBody)
       }).then(r => r.json()).then(d => {
         if (d && d.ok) showToast(`Auto-saved: ${name}`, 'success');
       }).catch(() => {});

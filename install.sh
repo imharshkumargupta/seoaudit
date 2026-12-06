@@ -10,7 +10,8 @@
 #   ./install-open-seo-crawler.sh --update-now # run the updater immediately (after install)
 set -euo pipefail
 
-REPO_URL="https://github.com/puneetindersingh/open-seo-crawler.git"
+REPO_URL="https://github.com/imharshkumargupta/seoaudit.git"
+OSC_UI_URL="${OSC_UI_URL:-https://imharshkumargupta.github.io/seoaudit}"
 INSTALL_DIR="$HOME/open-seo-crawler"
 SERVICE_NAME="open-seo-crawler"
 UPDATE_NAME="open-seo-crawler-update"
@@ -111,11 +112,23 @@ FREE_MB=$(df -Pm "$HOME" | awk 'NR==2 {print $4}')
 ok "Disk space: ${FREE_MB}MB free in \$HOME"
 
 if command -v ss >/dev/null 2>&1; then
-  if ss -ltn "( sport = :$PORT )" | grep -q ":$PORT"; then
-    fail "Port $PORT already in use. Stop whatever is listening, or edit app.py to change ports."
+  PORT_CANDIDATES="5002 5003 5004 5005 5052"
+  FREE_PORT=""
+  for p in $PORT_CANDIDATES; do
+    if ! ss -ltn "( sport = :$p )" | grep -q ":$p"; then
+      FREE_PORT="$p"
+      break
+    fi
+  done
+  if [ -z "$FREE_PORT" ]; then
+    warn "All preferred ports ($PORT_CANDIDATES) are in use — app will pick a free port at startup."
+  else
+    PORT="$FREE_PORT"
+    ok "Port $PORT is free"
   fi
+else
+  ok "Port $PORT selected (ss unavailable to pre-check)"
 fi
-ok "Port $PORT is free"
 
 if [ -d "$INSTALL_DIR" ] && [ ! -d "$INSTALL_DIR/.git" ]; then
   fail "$INSTALL_DIR exists but is not a git checkout. Remove or rename it first."
@@ -274,7 +287,14 @@ if [ "$LOCAL" = "$REMOTE" ]; then
   # The code on disk is current, but the running app may still be an older
   # build (an earlier pull whose restart never happened). Ask it which build
   # it loaded and restart it if that differs.
-  RUNNING=$(curl -fsS --max-time 5 "http://localhost:__PORT__/version" 2>/dev/null | sed -n 's/.*"sha": *"\([0-9a-f]*\)".*/\1/p' || true)
+  BRIDGE_PORT=$(cat "$HOME/.site-crawler-crawls/.agent-port" 2>/dev/null | tr -d '[:space:]' || true)
+  [ -n "$BRIDGE_PORT" ] || BRIDGE_PORT="__PORT__"
+  BRIDGE_TOKEN=$(cat "$HOME/.site-crawler-crawls/.agent-token" 2>/dev/null | tr -d '[:space:]' || true)
+  if [ -n "$BRIDGE_TOKEN" ]; then
+    RUNNING=$(curl -fsS --max-time 5 -H "X-OSC-Token: $BRIDGE_TOKEN" "http://127.0.0.1:${BRIDGE_PORT}/version" 2>/dev/null | sed -n 's/.*"sha": *"\([0-9a-f]*\)".*/\1/p' || true)
+  else
+    RUNNING=$(curl -fsS --max-time 5 "http://127.0.0.1:${BRIDGE_PORT}/version" 2>/dev/null | sed -n 's/.*"sha": *"\([0-9a-f]*\)".*/\1/p' || true)
+  fi
   if [ -n "$RUNNING" ] && [ "$RUNNING" != "$(git rev-parse --short HEAD)" ]; then
     log "code up to date ($LOCAL) but app is running $RUNNING, restarting"
     sudo /bin/systemctl restart "${SERVICE_NAME}.service"
@@ -407,8 +427,17 @@ if ! systemctl is-active --quiet ${SERVICE_NAME}.service; then
   tail -n 20 /var/log/${SERVICE_NAME}.log || true
   exit 1
 fi
-if ! curl -fsSL --max-time 5 "http://localhost:$PORT/" >/dev/null; then
-  warn "Service is running but http://localhost:$PORT/ not responding yet — give it a few seconds."
+if ! curl -fsSL --max-time 5 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 \
+   && ! curl -fsSL --max-time 5 "http://127.0.0.1:$PORT/" >/dev/null 2>&1; then
+  warn "Service is running but http://127.0.0.1:$PORT/ not responding yet — give it a few seconds."
+fi
+
+BRIDGE_PORT=$(cat "$HOME/.site-crawler-crawls/.agent-port" 2>/dev/null | tr -d '[:space:]' || true)
+[ -n "$BRIDGE_PORT" ] && PORT="$BRIDGE_PORT"
+BRIDGE_TOKEN=$(cat "$HOME/.site-crawler-crawls/.agent-token" 2>/dev/null | tr -d '[:space:]' || true)
+PAIR_URL=""
+if [ -n "${OSC_UI_URL:-}" ] && [ -n "$BRIDGE_TOKEN" ]; then
+  PAIR_URL="${OSC_UI_URL%/}/#pair=${PORT}:${BRIDGE_TOKEN}"
 fi
 
 # Collect LAN IPs (non-loopback, IPv4) for "open from another device" URLs
@@ -419,8 +448,13 @@ green "============================================================"
 green "  Open SEO Crawler is LIVE"
 green "============================================================"
 green ""
+if [ -n "$PAIR_URL" ]; then
+  green "  Hosted UI pairing URL:"
+  green "      $PAIR_URL"
+  green ""
+fi
 green "  On this computer:"
-green "      http://localhost:$PORT/"
+green "      http://127.0.0.1:$PORT/"
 if [ -n "$LAN_IPS" ]; then
   green ""
   green "  From another device on the same network:"
@@ -446,8 +480,13 @@ green "============================================================"
   echo "Open SEO Crawler — access URLs"
   echo "Installed: $(date)"
   echo ""
+  if [ -n "$PAIR_URL" ]; then
+    echo "Hosted UI pairing URL:"
+    echo "  $PAIR_URL"
+    echo ""
+  fi
   echo "On this computer:"
-  echo "  http://localhost:$PORT/"
+  echo "  http://127.0.0.1:$PORT/"
   if [ -n "$LAN_IPS" ]; then
     echo ""
     echo "From another device on the same network:"
@@ -460,7 +499,13 @@ green " URLs also saved to: $INSTALL_DIR/ACCESS_URLS.txt"
 
 # Auto-open in browser if a graphical session is present
 if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null 2>&1; then
-  echo ""
-  echo ">>> Opening http://localhost:$PORT/ in your default browser..."
-  xdg-open "http://localhost:$PORT/" >/dev/null 2>&1 &
+  if [ -n "$PAIR_URL" ]; then
+    echo ""
+    echo ">>> Opening $PAIR_URL in your default browser..."
+    xdg-open "$PAIR_URL" >/dev/null 2>&1 &
+  else
+    echo ""
+    echo ">>> Opening http://127.0.0.1:$PORT/ in your default browser..."
+    xdg-open "http://127.0.0.1:$PORT/" >/dev/null 2>&1 &
+  fi
 fi

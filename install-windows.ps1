@@ -6,7 +6,7 @@
 #   - Auto-update: runs `git pull` on every logon before launching the app
 #
 # Usage (from a NORMAL PowerShell window - no admin):
-#   iwr https://raw.githubusercontent.com/puneetindersingh/open-seo-crawler/master/install-windows.ps1 -OutFile install.ps1
+#   iwr https://imharshkumargupta.github.io/seoaudit/install-windows.ps1 -OutFile install.ps1
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
 #
 # Flags:
@@ -30,7 +30,8 @@ trap {
     exit 1
 }
 
-$REPO_URL    = 'https://github.com/puneetindersingh/open-seo-crawler.git'
+$REPO_URL    = 'https://github.com/imharshkumargupta/seoaudit.git'
+if (-not $env:OSC_UI_URL) { $env:OSC_UI_URL = 'https://imharshkumargupta.github.io/seoaudit' }
 $INSTALL_DIR = Join-Path $env:USERPROFILE 'open-seo-crawler'
 $APP_NAME    = 'Open SEO Crawler'
 $PORT        = 5002
@@ -186,12 +187,22 @@ if ($freeMb -lt $MIN_DISK_MB) {
 }
 OK ("Disk space: " + [string]$freeMb + "MB free on " + $drive.Name + ":")
 
-# Port free
-$portUsed = Get-NetTCPConnection -LocalPort $PORT -State Listen -ErrorAction SilentlyContinue
-if ($portUsed) {
-    Fail ("Port " + [string]$PORT + " is in use. Stop whatever is listening, or edit app.py to change ports.")
+# Port free (pick first free port from 5002..5005, 5052)
+$portCandidates = @(5002, 5003, 5004, 5005, 5052)
+$freePort = $null
+foreach ($p in $portCandidates) {
+    $used = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+    if (-not $used) {
+        $freePort = $p
+        break
+    }
 }
-OK ("Port " + [string]$PORT + " is free")
+if ($freePort) {
+    $PORT = $freePort
+    OK ("Port " + [string]$PORT + " is free")
+} else {
+    Warn "All preferred ports (5002-5005, 5052) are in use - app will pick a free port at startup."
+}
 
 # Existing install
 if ((Test-Path $INSTALL_DIR) -and -not (Test-Path (Join-Path $INSTALL_DIR '.git'))) {
@@ -332,10 +343,16 @@ Write-Host 'Open SEO Crawler starting on http://localhost:5002/ ...'
 Set-Content -Path $runPs1Path -Value $runPs1 -Encoding UTF8
 
 $stopPs1 = @'
-# Stop any Open SEO Crawler python process bound to port 5002.
-$conns = Get-NetTCPConnection -LocalPort 5002 -State Listen -ErrorAction SilentlyContinue
+# Stop any Open SEO Crawler python process bound to the active bridge port.
+$port = 5002
+$portFile = Join-Path $env:USERPROFILE '.site-crawler-crawls\.agent-port'
+if (Test-Path $portFile) {
+    $raw = (Get-Content -LiteralPath $portFile -Raw -ErrorAction SilentlyContinue).Trim()
+    if ($raw -match '^\d+$') { $port = [int]$raw }
+}
+$conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
 if (-not $conns) {
-    Write-Host 'Nothing listening on port 5002.'
+    Write-Host ('Nothing listening on port ' + [string]$port + '.')
     exit 0
 }
 $pids = $conns | Select-Object -ExpandProperty OwningProcess -Unique
@@ -356,8 +373,15 @@ $ErrorActionPreference = 'Stop'
 $env:GIT_OPTIONAL_LOCKS = '0'
 Set-Location -Path $PSScriptRoot
 
+$port = 5002
+$portFile = Join-Path $env:USERPROFILE '.site-crawler-crawls\.agent-port'
+if (Test-Path $portFile) {
+    $raw = (Get-Content -LiteralPath $portFile -Raw -ErrorAction SilentlyContinue).Trim()
+    if ($raw -match '^\d+$') { $port = [int]$raw }
+}
+
 # Stop the app first so git can rewrite tracked files without lock conflicts.
-$conns = Get-NetTCPConnection -LocalPort 5002 -State Listen -ErrorAction SilentlyContinue
+$conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
 if ($conns) {
     Write-Host 'Stopping running app...'
     $conns | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object {
@@ -386,14 +410,18 @@ if ($reqBefore -ne $reqAfter) {
 Write-Host 'Restarting app...'
 $helper = Join-Path $PSScriptRoot 'restart-helper.ps1'
 if (Test-Path $helper) {
-    & $helper -OldPid 0 -Port 5002
+    & $helper -OldPid 0 -Port $port
 } else {
     $pyw = Join-Path $PSScriptRoot 'venv\Scripts\pythonw.exe'
     Start-Process -FilePath $pyw -ArgumentList ('"' + (Join-Path $PSScriptRoot 'app.py') + '"') -WorkingDirectory $PSScriptRoot -WindowStyle Hidden | Out-Null
 }
 
-if (Get-NetTCPConnection -LocalPort 5002 -State Listen -ErrorAction SilentlyContinue) {
-    Write-Host 'Update complete - app is live at http://localhost:5002/' -ForegroundColor Green
+if (Test-Path $portFile) {
+    $raw = (Get-Content -LiteralPath $portFile -Raw -ErrorAction SilentlyContinue).Trim()
+    if ($raw -match '^\d+$') { $port = [int]$raw }
+}
+if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) {
+    Write-Host ('Update complete - app is live at http://127.0.0.1:' + [string]$port + '/') -ForegroundColor Green
 } else {
     Write-Host 'Update done but the app did not come back up. Run .\Run.ps1 to see the error, or check restart.log.' -ForegroundColor Yellow
 }
@@ -475,10 +503,16 @@ try {
 
 # Launch + verify via the robust helper (pythonw, no console). Falls back to a
 # bare launch if the helper file isn't present.
+$port = 5002
+$portFile = Join-Path $env:USERPROFILE '.site-crawler-crawls\.agent-port'
+if (Test-Path $portFile) {
+    $raw = (Get-Content -LiteralPath $portFile -Raw -ErrorAction SilentlyContinue).Trim()
+    if ($raw -match '^\d+$') { $port = [int]$raw }
+}
 $helper = Join-Path $PSScriptRoot 'restart-helper.ps1'
 if (Test-Path $helper) {
     Log 'launching via restart-helper'
-    & $helper -OldPid 0 -Port 5002 2>&1 | Out-Null
+    & $helper -OldPid 0 -Port $port 2>&1 | Out-Null
 } else {
     $pyw = Join-Path $PSScriptRoot 'venv\Scripts\pythonw.exe'
     $app = Join-Path $PSScriptRoot 'app.py'
@@ -528,12 +562,34 @@ Write-Host '>>> Starting the crawler...'
 Start-Process -FilePath $venvPythonw -ArgumentList ('"' + (Join-Path $INSTALL_DIR 'app.py') + '"') -WorkingDirectory $INSTALL_DIR -WindowStyle Hidden | Out-Null
 Start-Sleep -Seconds 4
 
+# Read persisted bridge port & token if written by the agent
+$portFile  = Join-Path $env:USERPROFILE '.site-crawler-crawls\.agent-port'
+$tokenFile = Join-Path $env:USERPROFILE '.site-crawler-crawls\.agent-token'
+if (Test-Path $portFile) {
+    $rawPort = (Get-Content -LiteralPath $portFile -Raw -ErrorAction SilentlyContinue).Trim()
+    if ($rawPort -match '^\d+$') { $PORT = [int]$rawPort }
+}
+$bridgeToken = ''
+if (Test-Path $tokenFile) {
+    $bridgeToken = (Get-Content -LiteralPath $tokenFile -Raw -ErrorAction SilentlyContinue).Trim()
+}
+
 # Verify
 try {
-    $r = Invoke-WebRequest -Uri ('http://localhost:' + [string]$PORT + '/') -TimeoutSec 5 -UseBasicParsing
+    $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + [string]$PORT + '/health') -TimeoutSec 5 -UseBasicParsing
     OK ('Service responding (HTTP ' + [string]$r.StatusCode + ')')
 } catch {
-    Warn ('Service may not be ready yet - try http://localhost:' + [string]$PORT + '/ in a few seconds.')
+    try {
+        $r = Invoke-WebRequest -Uri ('http://127.0.0.1:' + [string]$PORT + '/') -TimeoutSec 5 -UseBasicParsing
+        OK ('Service responding (HTTP ' + [string]$r.StatusCode + ')')
+    } catch {
+        Warn ('Service may not be ready yet - try http://127.0.0.1:' + [string]$PORT + '/ in a few seconds.')
+    }
+}
+
+$pairUrl = ''
+if ($env:OSC_UI_URL -and $bridgeToken) {
+    $pairUrl = $env:OSC_UI_URL.TrimEnd('/') + '/#pair=' + [string]$PORT + ':' + $bridgeToken
 }
 
 # -------- Collect LAN IPs --------
@@ -549,8 +605,13 @@ Green '============================================================'
 Green '  Open SEO Crawler is LIVE'
 Green '============================================================'
 Write-Host ''
+if ($pairUrl) {
+    Green '  Hosted UI pairing URL:'
+    Green ('      ' + $pairUrl)
+    Write-Host ''
+}
 Green '  On this computer:'
-Green ('      http://localhost:' + [string]$PORT + '/')
+Green ('      http://127.0.0.1:' + [string]$PORT + '/')
 if ($lanIps) {
     Write-Host ''
     Green '  From another device on the same network:'
@@ -570,7 +631,11 @@ Write-Host (' Disable auto:   delete shortcut in ' + $startupDir)
 Green '============================================================'
 
 # Save URLs to a file
-$urls = "Open SEO Crawler - access URLs`r`nInstalled: " + (Get-Date).ToString() + "`r`n`r`nOn this computer:`r`n  http://localhost:" + [string]$PORT + "/`r`n"
+$urls = "Open SEO Crawler - access URLs`r`nInstalled: " + (Get-Date).ToString() + "`r`n`r`n"
+if ($pairUrl) {
+    $urls += "Hosted UI pairing URL:`r`n  " + $pairUrl + "`r`n`r`n"
+}
+$urls += "On this computer:`r`n  http://127.0.0.1:" + [string]$PORT + "/`r`n"
 if ($lanIps) {
     $urls += "`r`nFrom another device on the same network:`r`n"
     foreach ($ip in $lanIps) {
@@ -582,4 +647,8 @@ Write-Host ''
 Write-Host (' URLs also saved to: ' + (Join-Path $INSTALL_DIR 'ACCESS_URLS.txt'))
 
 # Auto-open default browser
-Start-Process ('http://localhost:' + [string]$PORT + '/')
+if ($pairUrl) {
+    Start-Process $pairUrl
+} else {
+    Start-Process ('http://127.0.0.1:' + [string]$PORT + '/')
+}

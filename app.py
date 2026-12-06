@@ -18,9 +18,11 @@ Features:
 """
 from flask import Flask, render_template, request, Response, stream_with_context, jsonify, send_file
 import requests
+from requests.adapters import HTTPAdapter
 import json
 import os
 import re as _re
+import signal
 import sys
 import time
 import logging
@@ -31,34 +33,129 @@ from urllib.parse import urlparse, urljoin, urlunparse, parse_qs, urlencode
 from bs4 import BeautifulSoup
 import page_checks   # extra per-page crawler checks (pure, offline-testable)
 import crawl_throttle   # Retry-After parsing + latency-aware pacing (pure, offline-testable)
+import local_bridge
+from crawl_store import CrawlStore, find_near_duplicates_lsh
 
 app = Flask(__name__, static_folder='static', template_folder='templates')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(levelname)s: %(message)s')
 
+_SERVER_PORT = 5002
+_LAN_MODE = False
 
-@app.before_request
-def _refuse_cross_site_writes():
-    """Refuse state-changing requests a browser sent from another site.
+_RUNTIME_LOCK = threading.Lock()
+_RUNTIME_CLEANUPS = set()
+_ACTIVE_CRAWL_STOP_EVENTS = {}
 
-    The app has no login and listens on the LAN, and its POST routes pull
-    code, restart the process, start crawls and delete saved crawls. Any web
-    page the user has open could post to them: /update and /restart take no
-    body, so a plain form post reaches them with no CORS preflight. Browsers
-    label such requests (Sec-Fetch-Site, Origin), so anything not from this
-    app's own pages is refused. Scripts and curl send neither header and are
-    unaffected, and so are teammates opening the app by its LAN address.
-    """
-    if request.method in ('GET', 'HEAD', 'OPTIONS'):
-        return None
-    fetch_site = (request.headers.get('Sec-Fetch-Site') or '').lower()
-    if fetch_site and fetch_site not in ('same-origin', 'none'):
-        return jsonify({'ok': False, 'error': 'Refused: the request came from another site.'}), 403
-    origin = request.headers.get('Origin')
-    if origin is not None:
-        if origin == 'null' or urlparse(origin).netloc.lower() != (request.host or '').lower():
-            return jsonify({'ok': False, 'error': 'Refused: the request came from another site.'}), 403
-    return None
 
+def _register_runtime_resource(obj):
+    with _RUNTIME_LOCK:
+        _RUNTIME_CLEANUPS.add(obj)
+
+
+def _unregister_runtime_resource(obj):
+    with _RUNTIME_LOCK:
+        _RUNTIME_CLEANUPS.discard(obj)
+
+
+def cleanup_runtime():
+    """Stop active crawls and close Playwright/ChallengeBrowser/DB resources."""
+    with _RUNTIME_LOCK:
+        stop_events = list(_ACTIVE_CRAWL_STOP_EVENTS.values())
+        resources = list(_RUNTIME_CLEANUPS)
+        _RUNTIME_CLEANUPS.clear()
+    for ev in stop_events:
+        try:
+            ev.set()
+        except Exception:
+            pass
+    for res in resources:
+        try:
+            res.close()
+        except Exception:
+            pass
+    global _CRAWL_STORE
+    if _CRAWL_STORE is not None:
+        try:
+            _CRAWL_STORE.close()
+        except Exception:
+            pass
+        # crawl_id -> {'include': [patterns], 'exclude': [patterns]}. Workers read on
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
+def _bump_nofile_limit(target=8192):
+    """Raise RLIMIT_NOFILE soft limit on macOS so concurrent crawls don't hit 256 FDs."""
+    if sys.platform != 'darwin':
+        return
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        new_soft = min(target, hard) if hard != resource.RLIM_INFINITY else target
+        if soft < new_soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+    except Exception:
+        pass
+
+
+def _make_soup(html):
+    """Parse HTML with lxml for speed, falling back to stdlib html.parser."""
+    try:
+        return BeautifulSoup(html, 'lxml')
+    except Exception:
+        return BeautifulSoup(html, 'html.parser')
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify({
+        'ok': True,
+        'status': 'ok',
+        'version': STATIC_VERSION,
+        'build_sha': _BOOT_SHA,
+        'port': _SERVER_PORT,
+        'lan_mode': _LAN_MODE,
+    })
+
+_CRAWL_STORE = None
+_CRAWL_STORE_DB_PATH = None
+_CRAWL_STORE_LOCK = threading.Lock()
+
+
+def _get_crawl_store():
+    """Return the process-wide CrawlStore, re-creating if _CRAWL_FOLDER changed (e.g. in tests)."""
+    global _CRAWL_STORE, _CRAWL_STORE_DB_PATH
+    db_path = os.path.join(_CRAWL_FOLDER, 'crawls.db')
+    with _CRAWL_STORE_LOCK:
+        if _CRAWL_STORE is None or _CRAWL_STORE_DB_PATH != db_path:
+            if _CRAWL_STORE is not None:
+                try:
+                    _CRAWL_STORE.close()
+                except Exception:
+                    pass
+            _CRAWL_STORE = CrawlStore(db_path=db_path)
+            _CRAWL_STORE_DB_PATH = db_path
+        return _CRAWL_STORE
+
+
+@app.route('/crawl/<crawl_id>/changes', methods=['GET'])
+def crawl_changes(crawl_id):
+    """Return incremental crawl rows & status from SQLite since `since_seq`."""
+    try:
+        since_seq = int(request.args.get('since_seq', 0) or 0)
+    except (TypeError, ValueError):
+        since_seq = 0
+    try:
+        limit = max(1, min(int(request.args.get('limit', 500) or 500), 5000))
+    except (TypeError, ValueError):
+        limit = 500
+    data = _get_crawl_store().get_changes(crawl_id, since_seq=since_seq, limit=limit)
+    if data is None:
+        return jsonify({'error': 'Crawl not found'}), 404
+    return jsonify(data)
 # crawl_id -> {'include': [patterns], 'exclude': [patterns]}. Workers read on
 # every URL so the Apply button can mutate rules mid-crawl. Replace list refs
 # atomically (do not mutate in place) so concurrent readers see a consistent
@@ -470,7 +567,7 @@ def version():
         'sha': _BOOT_SHA,
         'disk_sha': disk,
         'restart_needed': disk != _BOOT_SHA,
-        'repo': 'puneetindersingh/open-seo-crawler',
+        'repo': 'imharshkumargupta/seoaudit',
     })
 
 
@@ -636,7 +733,7 @@ def restart_self():
             # checkout has no venv (a system-Python install).
             cmd = ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
                    '-WindowStyle', 'Hidden', '-File', helper,
-                   '-OldPid', str(own_pid), '-Port', '5002',
+                   '-OldPid', str(own_pid), '-Port', str(_SERVER_PORT),
                    '-Python', _sys.executable]
         else:
             # Fallback (pre-helper checkout): inline PowerShell, still no `start`.
@@ -649,6 +746,7 @@ def restart_self():
             ).format(pid=own_pid, pyw=pyw, app=app_py, repo=repo)
             cmd = ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
                    '-WindowStyle', 'Hidden', '-Command', ps]
+        cleanup_runtime()
         # When the app runs as a Task Scheduler task (or under any service
         # wrapper) it sits in a job object, and killing us ends the job and
         # every process in it, the helper included, so nothing comes back.
@@ -677,11 +775,7 @@ def restart_self():
     # systemd and launchd see nothing happen, and a plain `python3 app.py`
     # in a terminal restarts the same way.
     def _reexec():
-        for stream in (_sys.stdout, _sys.stderr):
-            try:
-                stream.flush()
-            except Exception:
-                pass
+        cleanup_runtime()
         # Werkzeug marks its listening socket inheritable and records it in
         # WERKZEUG_SERVER_FD for its reloader. Left that way, the socket rides
         # through exec, the new process cannot bind the port, and it exits.
@@ -1512,6 +1606,7 @@ class PlaywrightRenderer:
     can invoke. Requests are serialised through a queue.
     """
     _SENTINEL = object()
+    _RECYCLE_EVERY = 150
 
     def __init__(self, user_agent, launch_timeout=30):
         self._ua = user_agent
@@ -1519,15 +1614,28 @@ class PlaywrightRenderer:
         self._ready = threading.Event()
         self._init_error = None
         self._closed = False
+        _register_runtime_resource(self)
         self._thread = threading.Thread(target=self._run, daemon=True, name='pw-renderer')
         self._thread.start()
         if not self._ready.wait(timeout=launch_timeout):
+            _unregister_runtime_resource(self)
             raise RuntimeError('Playwright init timed out')
         if self._init_error:
+            _unregister_runtime_resource(self)
             raise RuntimeError(self._init_error)
 
+    def _new_context_page(self, browser):
+        context = browser.new_context(
+            viewport={'width': 1280, 'height': 900},
+            user_agent=self._ua,
+        )
+        page = context.new_page()
+        page.set_default_timeout(20000)
+        page.set_default_navigation_timeout(20000)
+        return context, page
+
     def _run(self):
-        pw = browser = page = None
+        pw = browser = context = page = None
         try:
             from playwright.sync_api import sync_playwright
             pw = sync_playwright().start()
@@ -1535,20 +1643,17 @@ class PlaywrightRenderer:
                 headless=True,
                 args=['--no-sandbox', '--disable-dev-shm-usage'],
             )
-            page = browser.new_page(
-                viewport={'width': 1280, 'height': 900},
-                user_agent=self._ua,
-            )
-            page.set_default_timeout(20000)
+            context, page = self._new_context_page(browser)
         except Exception as e:
             self._init_error = str(e)
             self._ready.set()
-            for obj, m in ((page, 'close'), (browser, 'close'), (pw, 'stop')):
+            for obj, m in ((page, 'close'), (context, 'close'), (browser, 'close'), (pw, 'stop')):
                 if obj is not None:
                     try: getattr(obj, m)()
                     except Exception: pass
             return
         self._ready.set()
+        pages_rendered = 0
         try:
             while True:
                 item = self._queue.get()
@@ -1557,6 +1662,13 @@ class PlaywrightRenderer:
                 url, timeout, future, want_clicks = item
                 if future.cancelled():
                     continue
+                if pages_rendered >= self._RECYCLE_EVERY or page is None or page.is_closed():
+                    for obj, m in ((page, 'close'), (context, 'close')):
+                        if obj is not None:
+                            try: getattr(obj, m)()
+                            except Exception: pass
+                    context, page = self._new_context_page(browser)
+                    pages_rendered = 0
                 err_parts = []
                 html = ''
                 try:
@@ -1577,10 +1689,11 @@ class PlaywrightRenderer:
                         click_links = _discover_js_click_links(page, page.url or url)
                     except Exception as e:
                         err_parts.append(f'js-click: {str(e)[:160]}')
+                pages_rendered += 1
                 err = '; '.join(err_parts) if err_parts else None
                 future.set_result((html, err, click_links) if want_clicks else (html, err))
         finally:
-            for obj, m in ((page, 'close'), (browser, 'close'), (pw, 'stop')):
+            for obj, m in ((page, 'close'), (context, 'close'), (browser, 'close'), (pw, 'stop')):
                 if obj is not None:
                     try: getattr(obj, m)()
                     except Exception: pass
@@ -1616,6 +1729,7 @@ class PlaywrightRenderer:
         if self._closed:
             return
         self._closed = True
+        _unregister_runtime_resource(self)
         try:
             self._queue.put(self._SENTINEL)
         except Exception:
@@ -1801,11 +1915,11 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
         'og_tags': {}, 'twitter_tags': {}, 'analytics': [],
     }
 
+    resp = None
     try:
         # Retry loop for transient failures (5xx, 429, connection errors).
         # 403 gets a UA-fallback instead of a delay-and-retry, because 403 is
         # usually bot-fingerprint detection rather than a rate limit.
-        resp = None
         retries_done = 0
         last_exc = None
         ssl_bypassed = False
@@ -1818,15 +1932,14 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
                 # PDF; the content-type check below then skips it without
                 # downloading the file (a crawl of a download page pulled 26
                 # full release archives before this).
-                resp = session.get(url, timeout=15, allow_redirects=True, stream=True)
+                resp = session.get(url, timeout=15, allow_redirects=True, verify=not ssl_bypassed, stream=True)
                 last_exc = None
             except requests.exceptions.SSLError as e:
                 # Broken/incomplete certificate chain (most often a missing
                 # intermediate cert). The site IS reachable — browsers fetch the
                 # missing intermediate via AIA automatically, requests does not.
-                # Retry with verification OFF so the crawl can proceed, flag it
-                # loudly, and disable verify for the rest of this session so we
-                # don't pay a failed handshake on every subsequent page.
+                # Retry with verification OFF so the crawl can proceed and flag
+                # it loudly; keep verify=False per-request (do not mutate session).
                 last_exc = e
                 try:
                     import urllib3
@@ -1837,7 +1950,6 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
                     resp = session.get(url, timeout=15, allow_redirects=True, verify=False, stream=True)
                     last_exc = None
                     ssl_bypassed = True
-                    session.verify = False
                 except requests.exceptions.RequestException as e2:
                     last_exc = e2
                     resp = None
@@ -1919,10 +2031,21 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
                             'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36',
                             'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0',
                         ):
+                            _alt_headers = {'User-Agent': _alt_ua}
+                            if 'Chrome/' not in _alt_ua:
+                                _alt_headers.update({
+                                    'Sec-Ch-Ua': None,
+                                    'Sec-Ch-Ua-Mobile': None,
+                                    'Sec-Ch-Ua-Platform': None,
+                                })
                             try:
                                 alt = session.get(url, timeout=15, allow_redirects=True,
-                                                  headers={'User-Agent': _alt_ua}, stream=True)
+                                                  headers=_alt_headers, verify=not ssl_bypassed, stream=True)
                                 if alt.status_code not in (403, 429):
+                                    try:
+                                        resp.close()
+                                    except Exception:
+                                        pass
                                     resp = alt
                                     result['ua_fallback'] = _alt_ua.split(')')[0] + ')'
                                     break
@@ -2154,7 +2277,7 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
             except Exception as e:
                 result.setdefault('render_errors', []).append(f'render: {str(e)[:160]}')
 
-        soup = BeautifulSoup(raw_html, 'html.parser')
+        soup = _make_soup(raw_html)
 
         # Title
         title_tag = soup.find('title')
@@ -2893,6 +3016,12 @@ def _crawl_page(url, session, domain, pw_renderer=None, ignore_noindex=False, ca
     except Exception as e:
         result['error'] = str(e)[:100]
         result['issues'].append(f'Error: {str(e)[:60]}')
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     return result
 
@@ -3286,6 +3415,18 @@ def sitemap_analyse():
         domain = 'https://' + domain
     results = data.get('results') or []
     inlinks_map = data.get('inlinks') or {}
+    crawl_id = (data.get('crawl_id') or '').strip()
+    if crawl_id and not results:
+        store = _get_crawl_store()
+        results = store.get_pages(crawl_id)
+        if not inlinks_map:
+            inlinks_map = store.get_inlinks(crawl_id)
+        if not domain:
+            loaded = store.load_crawl(crawl_id)
+            if loaded:
+                domain = (loaded.get('seed') or '').rstrip('/')
+                if domain and not _HAS_SCHEME_RE.match(domain):
+                    domain = 'https://' + domain
     manual_sm = (data.get('sitemap_url') or '').strip()
 
     if not domain:
@@ -3491,7 +3632,10 @@ def _nd_strip_selectors(html_or_text, selectors):
 @app.route('/near-dup-content', methods=['POST'])
 def near_dup_content():
     payload = request.get_json(silent=True) or {}
+    crawl_id = (payload.get('crawl_id') or '').strip()
     pages = payload.get('pages') or []
+    if crawl_id and not pages:
+        pages = _get_crawl_store().get_pages(crawl_id, include_body=True)
     try:
         threshold = float(payload.get('threshold', 0.90))
     except (TypeError, ValueError):
@@ -3499,9 +3643,7 @@ def near_dup_content():
     threshold = max(0.5, min(0.99, threshold))
     exclude_sel = (payload.get('exclude_selectors') or '').strip()
 
-    t0 = time.perf_counter()
-
-    docs = []
+    filtered = []
     skipped = 0
     for p in pages:
         url = (p.get('url') or '').strip()
@@ -3518,61 +3660,14 @@ def near_dup_content():
             continue
         if exclude_sel:
             body = _nd_strip_selectors(body, exclude_sel)
-        toks = [t for t in _nd_tokenize(body) if t not in _ND_STOP and len(t) > 1]
-        if len(toks) < 20:
-            skipped += 1
-            continue
-        docs.append({'url': url, 'tokens': toks})
+        filtered.append({'url': url, 'body_text': body})
 
-    df = {}
-    for d in docs:
-        for t in set(d['tokens']):
-            df[t] = df.get(t, 0) + 1
-    common_terms = {t for t, c in df.items() if c >= 2}
-
-    n = 5
-    sets = []
-    for d in docs:
-        toks = [t for t in d['tokens'] if t in common_terms]
-        if len(toks) < n:
-            sets.append({'url': d['url'], 'shingles': set()})
-            continue
-        shingles = {' '.join(toks[i:i + n]) for i in range(len(toks) - n + 1)}
-        sets.append({'url': d['url'], 'shingles': shingles})
-
-    pairs = []
-    M = len(sets)
-    for i in range(M):
-        sa = sets[i]['shingles']
-        if not sa:
-            continue
-        for j in range(i + 1, M):
-            sb = sets[j]['shingles']
-            if not sb:
-                continue
-            inter = len(sa & sb)
-            union = len(sa | sb)
-            if not union:
-                continue
-            sim = inter / union
-            if sim >= threshold:
-                sample = next(iter(sa & sb), '') if inter else ''
-                pairs.append({
-                    'url_a': sets[i]['url'],
-                    'url_b': sets[j]['url'],
-                    'similarity': round(sim, 4),
-                    'shared_phrase_sample': sample,
-                })
-    pairs.sort(key=lambda p: -p['similarity'])
-
+    lsh_res = find_near_duplicates_lsh(filtered, threshold=threshold)
+    stats = dict(lsh_res.get('stats') or {})
+    stats['docs_skipped'] = stats.get('docs_skipped', 0) + skipped
     return jsonify({
-        'pairs': pairs,
-        'stats': {
-            'docs_analysed': M,
-            'docs_skipped': skipped,
-            'threshold': threshold,
-            'took_ms': int((time.perf_counter() - t0) * 1000),
-        },
+        'pairs': lsh_res.get('pairs', []),
+        'stats': stats,
     })
 
 
@@ -4155,7 +4250,11 @@ def bot_check():
             n = max(1, min(int(data.get('sample') or 10), 100))
         except (TypeError, ValueError):
             n = 10
-        urls = _bot_sample(data.get('results') or [], n)
+        _bot_rows = data.get('results') or []
+        _bot_cid = (data.get('crawl_id') or '').strip()
+        if _bot_cid and not _bot_rows:
+            _bot_rows = _get_crawl_store().get_pages(_bot_cid)
+        urls = _bot_sample(_bot_rows, n)
     urls = urls[:100]
     if not urls:
         return jsonify({'error': 'No crawled HTML pages returning 200 to check.'}), 400
@@ -4351,7 +4450,23 @@ def crawl_site():
 
     app.logger.info(f"[crawler] Starting crawl of {seed_url} (max={max_pages}, depth={max_depth}, delay={crawl_delay}s, js={render_js}) from {request.remote_addr}")
 
-    def generate():
+    event_q = queue.Queue()
+    stop_ev = threading.Event()
+    _SENTINEL = object()
+    with _RUNTIME_LOCK:
+        _ACTIVE_CRAWL_STOP_EVENTS[crawl_id] = stop_ev
+
+    store = _get_crawl_store()
+    try:
+        store.create_crawl(crawl_id, seed_url=seed_url, status='running')
+    except Exception as _st_err:
+        app.logger.warning(f"[crawler] store create_crawl failed: {_st_err}")
+
+    def _emit(payload):
+        event_q.put(f"data: {json.dumps(payload)}\n\n")
+
+    def _crawl_worker():
+      try:
         # Fetch robots.txt up-front so the user sees what we're following.
         # If ignore_robots is set, we still fetch (informational) but won't enforce.
         # We replace stdlib urllib.robotparser with our own wildcard-aware
@@ -4371,18 +4486,21 @@ def crawl_site():
                 robots_rules = resp.text.count('Disallow')
                 robots_status = 'ignored' if ignore_robots else 'respecting'
                 robots_issues = _analyze_robots_txt(resp.text)
-                yield f"data: {json.dumps({'type':'info','msg':f'Downloaded robots.txt ({robots_rules} Disallow rules), {robots_status}'})}\n\n"
+                _emit({'type': 'info', 'msg': f'Downloaded robots.txt ({robots_rules} Disallow rules), {robots_status}'})
                 if robots_issues:
-                    yield f"data: {json.dumps({'type':'info','msg':'robots.txt: ' + '; '.join(robots_issues)})}\n\n"
+                    _emit({'type': 'info', 'msg': 'robots.txt: ' + '; '.join(robots_issues)})
             else:
                 robots_status = 'not found'
-                yield f"data: {json.dumps({'type':'info','msg':f'robots.txt returned HTTP {resp.status_code}, no rules to enforce'})}\n\n"
+                _emit({'type': 'info', 'msg': f'robots.txt returned HTTP {resp.status_code}, no rules to enforce'})
         except Exception as e:
             robots_status = 'error'
-            yield f"data: {json.dumps({'type':'info','msg':f'robots.txt unreachable ({str(e)[:80]}), continuing without'})}\n\n"
+            _emit({'type': 'info', 'msg': f'robots.txt unreachable ({str(e)[:80]}), continuing without'})
 
         session = requests.Session()
         session.max_redirects = CRAWL_MAX_REDIRECTS
+        _adapter = HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers)
+        session.mount('http://', _adapter)
+        session.mount('https://', _adapter)
         # Realistic Chrome header set. Default python-requests UA + empty
         # Accept-Language triggers 403 on Shopify/Cloudflare-fronted stores.
         # Sec-Fetch-Site=same-origin is correct for crawl traffic (we follow
@@ -4421,7 +4539,7 @@ def crawl_site():
                 if 'Chrome/' not in _ua:
                     for _h in ('Sec-Ch-Ua', 'Sec-Ch-Ua-Mobile', 'Sec-Ch-Ua-Platform'):
                         session.headers.pop(_h, None)
-                yield f"data: {json.dumps({'type': 'info', 'msg': f'Crawling as: {_ua[:70]}'})}\n\n"
+                _emit({'type': 'info', 'msg': f'Crawling as: {_ua[:70]}'})
 
         # Headed-browser fallback for bot challenges. Constructed eagerly but
         # launches lazily on the first challenge, so a normal crawl never pays
@@ -4434,6 +4552,7 @@ def crawl_site():
                     user_agent=crawl_ua,
                     delay=max(crawl_delay, 2.0),
                 )
+                _register_runtime_resource(challenge_browser)
             except Exception as e:
                 app.logger.warning(f"[crawler] challenge browser unavailable: {e}")
                 challenge_browser = None
@@ -4448,7 +4567,7 @@ def crawl_site():
             for _pw_attempt in range(2):
                 try:
                     pw_renderer = PlaywrightRenderer(user_agent=crawl_ua)
-                    yield f"data: {json.dumps({'type': 'info', 'msg': 'JS rendering enabled (Playwright). Crawl will be 3-5x slower.'})}\n\n"
+                    _emit({'type': 'info', 'msg': 'JS rendering enabled (Playwright). Crawl will be 3-5x slower.'})
                     break
                 except Exception as e:
                     pw_renderer = None
@@ -4456,7 +4575,7 @@ def crawl_site():
                     if _pw_attempt == 0 and _js_renderer_installable(str(e)):
                         try:
                             for _msg in _install_js_renderer():
-                                yield f"data: {json.dumps({'type': 'info', 'msg': _msg})}\n\n"
+                                _emit({'type': 'info', 'msg': _msg})
                             continue
                         except Exception as ie:
                             js_unavailable = str(ie)
@@ -4464,7 +4583,7 @@ def crawl_site():
                     js_unavailable = str(e)
                     break
             if js_unavailable:
-                yield f"data: {json.dumps({'type': 'warning', 'msg': f'JS rendering could not start ({js_unavailable[:160]}). Crawling plain HTML only.'})}\n\n"
+                _emit({'type': 'warning', 'msg': f'JS rendering could not start ({js_unavailable[:160]}). Crawling plain HTML only.'})
 
         if resumed_state:
             queue = deque(tuple(item) for item in resumed_state.get('queue', []))
@@ -4511,13 +4630,13 @@ def crawl_site():
             slash_probes = set()
 
         tracked_kws = []  # left in place for payload compatibility; no external data sources in the public build
-        yield f"data: {json.dumps({'type': 'start', 'domain': domain, 'workers': max_workers, 'crawl_id': crawl_id})}\n\n"
+        _emit({'type': 'start', 'domain': domain, 'workers': max_workers, 'crawl_id': crawl_id})
 
         # CMS fingerprint using the seed page (cheap HEAD+GET already handles this below,
         # but we want the info up-front so the UI can badge + offer one-click recommendations).
         try:
-            cms_resp = session.get(seed_url, timeout=10, allow_redirects=True)
-            cms_info = detect_cms(seed_url, _decoded_html(cms_resp), dict(cms_resp.headers))
+            with session.get(seed_url, timeout=10, allow_redirects=True) as cms_resp:
+                cms_info = detect_cms(seed_url, _decoded_html(cms_resp), dict(cms_resp.headers))
             if cms_info.get('cms'):
                 prof = CMS_PROFILES.get(cms_info['cms'], {})
                 cms_info['profile'] = {
@@ -4526,7 +4645,7 @@ def crawl_site():
                     'schema_warnings': prof.get('schema_warnings', []),
                     'tips': prof.get('tips', []),
                 }
-            yield f"data: {json.dumps({'type': 'cms_detected', **cms_info})}\n\n"
+            _emit({'type': 'cms_detected', **cms_info})
         except Exception as _cms_err:
             app.logger.info(f"[crawler] CMS detection skipped: {_cms_err}")
 
@@ -4537,7 +4656,7 @@ def crawl_site():
         host_last_fetch = {}
         host_lock = threading.Lock()
         host_backoff = {}      # host → multiplier for adaptive slow-down on 429/403/503
-        host_pause_until = {}  # host → epoch-seconds to halt ALL workers for this host
+        host_pause_until = {}  # host → monotonic-seconds to halt ALL workers for this host
         # Latency-aware pacing: a host that answers slowly without ever sending
         # a 429/503 gets its requests spaced out, and released when it recovers.
         latency_throttle = crawl_throttle.LatencyThrottle(enabled=auto_throttle)
@@ -4551,11 +4670,11 @@ def crawl_site():
             # set after a 429/403/503. The pause blocks every worker targeting
             # this host, not just the one that saw the error.
             host = _up(u).netloc
-            while True:
+            while not stop_ev.is_set():
                 _live = (ACTIVE_CRAWL_RULES.get(crawl_id) or {}).get('crawl_delay')
                 live_delay = float(_live) if _live is not None else crawl_delay
                 with host_lock:
-                    now = time.time()
+                    now = time.monotonic()
                     last = host_last_fetch.get(host, 0)
                     pause_until = host_pause_until.get(host, 0)
                     backoff = host_backoff.get(host, 1.0)
@@ -4564,7 +4683,7 @@ def crawl_site():
                     if wait <= 0:
                         host_last_fetch[host] = now
                         return
-                time.sleep(min(wait, 5))  # wake periodically in case pause is extended
+                stop_ev.wait(timeout=min(wait, 5))  # wake periodically in case pause is extended
 
         def _adjust_host_backoff(u, page_data):
             host = _up(u).netloc
@@ -4572,11 +4691,12 @@ def crawl_site():
             waf = page_data.get('_waf_block')  # 'wordfence'/'cloudflare'/'sucuri'/'siteground' or None
             with host_lock:
                 cur = host_backoff.get(host, 1.0)
+                now_mono = time.monotonic()
                 if status in (429, 503):
                     # Hard slow-down on the first hit: jump straight to 10×.
                     host_backoff[host] = max(cur * 2, 10.0) if cur < 10.0 else min(cur * 2, 40.0)
                     hint = float(page_data.get('_retry_hint') or 0)
-                    existing = host_pause_until.get(host, 0) - time.time()
+                    existing = host_pause_until.get(host, 0) - now_mono
                     if waf:
                         # WAF tripped — 30s won't help (Wordfence default block is 5-60min).
                         # Pause 5 min minimum and jump backoff to 20× so any resume crawls
@@ -4586,19 +4706,19 @@ def crawl_site():
                     else:
                         # Plain transient 503 (host briefly down, not WAF) — short pause.
                         pause_secs = max(hint, 30.0, existing)
-                    host_pause_until[host] = time.time() + pause_secs
+                    host_pause_until[host] = now_mono + pause_secs
                 elif status == 403:
                     # 403 = Cloudflare/Shopify bot block. Treat like 429 — pause
                     # the host so all workers stop hammering, and escalate backoff
                     # hard so when we resume we're an order of magnitude slower.
                     host_backoff[host] = max(cur * 3, 10.0) if cur < 10.0 else min(cur * 2, 30.0)
-                    existing = host_pause_until.get(host, 0) - time.time()
+                    existing = host_pause_until.get(host, 0) - now_mono
                     if waf:
                         pause_secs = max(300.0, existing)
                         host_backoff[host] = max(cur * 5, 20.0) if cur < 20.0 else min(cur * 2, 40.0)
                     else:
                         pause_secs = max(60.0, existing)
-                    host_pause_until[host] = time.time() + pause_secs
+                    host_pause_until[host] = now_mono + pause_secs
                 elif status == 0 or page_data.get('error'):
                     # Transient connection/network error — bump backoff lightly,
                     # don't pause the host (other URLs may still work fine).
@@ -4622,6 +4742,9 @@ def crawl_site():
 
         in_flight = {}  # future -> (url, depth)
         consecutive_errors = 0
+        consecutive_net_errors = 0
+        last_wall = time.time()
+        last_mono = time.monotonic()
 
         def _visit(url):
             visited.add(url)
@@ -4662,8 +4785,21 @@ def crawl_site():
                     fut = executor.submit(_fetch_job, nxt[0], nxt[1])
                     in_flight[fut] = nxt
 
-                while in_flight:
-                    done_set, _ = _fwait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                while in_flight and not stop_ev.is_set():
+                    done_set, _ = _fwait(in_flight.keys(), timeout=15.0, return_when=FIRST_COMPLETED)
+                    # Sleep/wake detection: on macOS/Linux monotonic stops or lags wall clock during sleep
+                    _cur_wall = time.time()
+                    _cur_mono = time.monotonic()
+                    _sleep_gap = (_cur_wall - last_wall) - (_cur_mono - last_mono)
+                    last_wall, last_mono = _cur_wall, _cur_mono
+                    if _sleep_gap > 15.0:
+                        _emit({'type': 'info', 'msg': f'System sleep/wake detected ({int(_sleep_gap)}s) — pausing briefly for network recovery'})
+                        consecutive_errors = 0
+                        consecutive_net_errors = 0
+                        stop_ev.wait(timeout=2.0)
+                    if not done_set:
+                        event_q.put(': heartbeat\n\n')
+                        continue
                     for fut in done_set:
                         submitted = in_flight.pop(fut, None)
                         try:
@@ -4677,7 +4813,7 @@ def crawl_site():
 
                         # A host that turned slow (or recovered) since the last result.
                         for _note in latency_throttle.pop_notices():
-                            yield f"data: {json.dumps({'type': 'speed_adjusted', 'reason': _note})}\n\n"
+                            _emit({'type': 'speed_adjusted', 'reason': _note})
 
                         # Count adaptive signal for surfacing a speed notice
                         status = page_data.get('status_code', 0)
@@ -4685,13 +4821,20 @@ def crawl_site():
                         if _waf_kind:
                             # WAF block — surface it immediately, regardless of streak count.
                             # 5-min pause is already applied via _adjust_host_backoff.
-                            _pause = max(0, host_pause_until.get(_up(url).netloc, 0) - time.time())
-                            yield f"data: {json.dumps({'type': 'speed_adjusted', 'reason': f'{_waf_kind.title()} blocked the crawler. Host paused {int(_pause)}s and slowed down.'})}\n\n"
+                            _pause = max(0, host_pause_until.get(_up(url).netloc, 0) - time.monotonic())
+                            _emit({'type': 'speed_adjusted', 'reason': f'{_waf_kind.title()} blocked the crawler. Host paused {int(_pause)}s and slowed down.'})
+                        if status == 0 and page_data.get('error'):
+                            consecutive_net_errors += 1
+                            if consecutive_net_errors >= 5 and consecutive_net_errors % 5 == 0:
+                                _emit({'type': 'speed_adjusted', 'reason': 'Network appears offline or unreachable — pausing 15s before retrying'})
+                                stop_ev.wait(timeout=15.0)
+                        else:
+                            consecutive_net_errors = 0
                         if status in (429, 503, 403) or status == 0 or page_data.get('error'):
                             consecutive_errors += 1
                             if consecutive_errors in (3, 6, 12):
                                 _reason_code = status if status else 'connection errors'
-                                yield f"data: {json.dumps({'type': 'speed_adjusted', 'reason': f'HTTP {_reason_code}: slowing down for this host'})}\n\n"
+                                _emit({'type': 'speed_adjusted', 'reason': f'HTTP {_reason_code}: slowing down for this host'})
                         else:
                             consecutive_errors = max(0, consecutive_errors - 1)
 
@@ -4705,8 +4848,8 @@ def crawl_site():
                             url_retry_count[url] = tries
                             if tries < 3:
                                 queue.append((url, depth))
-                                _pause = max(0, host_pause_until.get(_up(url).netloc, 0) - time.time())
-                                yield f"data: {json.dumps({'type': 'speed_adjusted', 'reason': f'HTTP 429: host paused {int(_pause)}s, page queued again (try {tries + 1} of 3)'})}\n\n"
+                                _pause = max(0, host_pause_until.get(_up(url).netloc, 0) - time.monotonic())
+                                _emit({'type': 'speed_adjusted', 'reason': f'HTTP 429: host paused {int(_pause)}s, page queued again (try {tries + 1} of 3)'})
                                 continue
 
                         link_urls = page_data.get('internal_link_urls', [])
@@ -4754,6 +4897,7 @@ def crawl_site():
 
                         # Enqueue discovered links + record inlinks
                         source_url = page_data.get('url') or url
+                        inlink_batch = []
                         for entry in link_urls:
                             if isinstance(entry, (list, tuple)):
                                 link = entry[0]
@@ -4766,6 +4910,7 @@ def crawl_site():
                                 inlink_seen.add(key)
                                 inlinks_map.setdefault(link, []).append(
                                     {'source': source_url, 'anchor': anchor, 'placement': placement})
+                                inlink_batch.append((link, source_url, anchor, placement))
                             alt = _crawl_slash_alt(link)
                             if link not in visited and (not alt or alt not in visited) and _url_allowed(link):
                                 # Mark on enqueue (not dequeue) so the same URL
@@ -4813,12 +4958,19 @@ def crawl_site():
                             page_data['issues'] = list(robots_issues) + (page_data.get('issues') or [])
                             robots_attached = True
 
+                        try:
+                            store.append_page(crawl_id, page_data)
+                            if inlink_batch:
+                                store.append_inlinks(crawl_id, inlink_batch)
+                        except Exception as _st_err:
+                            app.logger.warning(f"[crawler] store append failed: {_st_err}")
+
                         from itertools import islice as _islice
                         queue_sample = [u for u, _d in _islice(queue, 100)]
-                        yield f"data: {json.dumps({'type': 'page', 'data': page_data, 'crawled': len(results), 'queued': len(queue), 'errors': errors, 'queue_sample': queue_sample})}\n\n"
+                        _emit({'type': 'page', 'data': page_data, 'crawled': len(results), 'queued': len(queue), 'errors': errors, 'queue_sample': queue_sample})
 
                     # Keep the pool topped up
-                    while len(in_flight) < max_workers and (len(results) + len(in_flight)) < _current_max():
+                    while not stop_ev.is_set() and len(in_flight) < max_workers and (len(results) + len(in_flight)) < _current_max():
                         nxt = _dequeue_next()
                         if nxt is None:
                             break
@@ -4828,89 +4980,31 @@ def crawl_site():
                 # In-flight drained. Either queue is exhausted, the user asked
                 # us to finalize, or we hit the page cap with URLs still queued.
                 _state = ACTIVE_CRAWL_LIMITS.get(crawl_id) or {}
-                if _state.get('finalize') or not queue:
+                if stop_ev.is_set() or _state.get('finalize') or not queue:
                     break
 
                 # Hit the cap with URLs still queued — surface a prompt and
                 # wait for the user to either bump the cap or finalize.
                 from itertools import islice as _islice
                 queue_sample = [u for u, _d in _islice(queue, 100)]
-                yield f"data: {json.dumps({'type': 'limit_reached', 'queued': len(queue), 'fetched': len(results), 'current_max': _current_max(), 'crawl_id': crawl_id, 'queue_sample': queue_sample})}\n\n"
+                _emit({'type': 'limit_reached', 'queued': len(queue), 'fetched': len(results), 'current_max': _current_max(), 'crawl_id': crawl_id, 'queue_sample': queue_sample})
                 _ev = _state.get('continue_event')
                 if _ev is None:
                     break
-                while not _ev.wait(timeout=15):
-                    yield ': waiting\n\n'  # SSE comment heartbeat
+                while not stop_ev.is_set() and not _ev.wait(timeout=15):
+                    event_q.put(': waiting\n\n')  # SSE comment heartbeat
                 _ev.clear()
                 _state2 = ACTIVE_CRAWL_LIMITS.get(crawl_id) or {}
-                if _state2.get('finalize'):
+                if stop_ev.is_set() or _state2.get('finalize'):
                     break
-                yield f"data: {json.dumps({'type': 'crawl_resumed', 'new_max': _current_max(), 'queued': len(queue)})}\n\n"
+                _emit({'type': 'crawl_resumed', 'new_max': _current_max(), 'queued': len(queue)})
 
-        except GeneratorExit:
-            # Re-enqueue any in-flight URLs so resume picks them up. URL stays
-            # in `visited` (it's been seen) — dequeue doesn't gate on visited.
-            for _fut, _submitted in list(in_flight.items()):
-                if not _submitted:
-                    continue
-                _u, _d = _submitted
-                queue.appendleft((_u, _d))
-            # Prune anything older than TTL while we're here
-            _now = time.time()
-            for _cid in list(SUSPENDED_CRAWLS.keys()):
-                if _now - SUSPENDED_CRAWLS[_cid].get('created', 0) > SUSPENDED_CRAWL_TTL:
-                    SUSPENDED_CRAWLS.pop(_cid, None)
-            # Persist state for resume
-            SUSPENDED_CRAWLS[crawl_id] = {
-                'created': _now,
-                'seed_url': seed_url,
-                'domain': domain,
-                'queue': list(queue),
-                'visited': list(visited),
-                'queued_exact': list(queued_exact),
-                'slash_probes': list(slash_probes),
-                'results': results,
-                'inlinks_map': inlinks_map,
-                'errors': errors,
-                'total_time': total_time,
-                'config': {
-                    'max_pages': max_pages,
-                    'max_depth': max_depth,
-                    'crawl_delay': crawl_delay,
-                    'auto_throttle': auto_throttle,
-                    'render_js': render_js,
-                    'compare_no_js': compare_no_js,
-                    'ignore_robots': ignore_robots,
-                    'ignore_noindex': ignore_noindex,
-                    'max_workers': max_workers,
-                },
-            }
-            app.logger.info(f"[crawler] {crawl_id} suspended (resumable for {SUSPENDED_CRAWL_TTL//60}m): {len(results)} done, {len(queue)} queued")
-            session.close()
-            _teardown_pw(pw_renderer)
-            if challenge_browser is not None:
-                challenge_browser.close()
-            ACTIVE_CRAWL_RULES.pop(crawl_id, None)
-            ACTIVE_CRAWL_LIMITS.pop(crawl_id, None)
-            return
-        except BaseException:
-            # An error, or the browser dropping the stream (GeneratorExit),
-            # skips the cleanup that follows this block. Close the HTTP
-            # session and the headless Chromium here, or they stay alive
-            # until the app restarts.
-            session.close()
-            _teardown_pw(pw_renderer)
-            raise
         finally:
-            # The challenge browser owns an Xvfb display and a Chrome process.
-            # Close it on every exit path — an unhandled error here would
-            # otherwise leak both for the lifetime of the app. close() is
-            # idempotent, so the explicit calls below stay harmless.
             if challenge_browser is not None:
+                _unregister_runtime_resource(challenge_browser)
                 challenge_browser.close()
-
-        session.close()
-        _teardown_pw(pw_renderer)
+            session.close()
+            _teardown_pw(pw_renderer)
 
         # Summary
         avg_time = round(total_time / len(results), 2) if results else 0
@@ -5154,14 +5248,51 @@ def crawl_site():
                                "to other domains). Adjust the filters or enable 'Ignore robots.txt' and retry.")
 
         app.logger.info(f"[crawler] Crawl complete: {len(results)} pages, {errors} errors, {avg_time}s avg, {len(dup_titles)} dup titles, {len(orphans)} orphans" + (f" | stop_reason: {stop_reason}" if stop_reason else ""))
+        try:
+            store.update_crawl_meta(
+                crawl_id,
+                status='stopped' if stop_ev.is_set() else 'done',
+                summary=summary,
+                reports=reports,
+            )
+        except Exception as _st_err:
+            app.logger.warning(f"[crawler] store update_crawl_meta failed: {_st_err}")
         # late_issues: crawl-level findings, which only exist once every row
         # is in hand. The rows themselves were streamed long before this, so
         # without sending them here the browser never sees them and neither
         # does the crawl it saves.
-        yield f"data: {json.dumps({'type': 'complete', 'total': len(results), 'summary': summary, 'inlinks': inlinks_payload, 'reports': reports, 'late_issues': _crawl_extra, 'stop_reason': stop_reason})}\n\n"
-        yield "data: [DONE]\n\n"
+        _emit({'type': 'complete', 'total': len(results), 'summary': summary, 'inlinks': inlinks_payload, 'reports': reports, 'late_issues': _crawl_extra, 'stop_reason': stop_reason})
+        event_q.put("data: [DONE]\n\n")
+      except Exception as _worker_err:
+        app.logger.exception(f"[crawler] worker crashed for {crawl_id}")
+        try:
+            store.update_crawl_meta(crawl_id, status='error')
+        except Exception:
+            pass
+        _emit({'type': 'error', 'error': str(_worker_err)[:200]})
+      finally:
         ACTIVE_CRAWL_RULES.pop(crawl_id, None)
         ACTIVE_CRAWL_LIMITS.pop(crawl_id, None)
+        with _RUNTIME_LOCK:
+            _ACTIVE_CRAWL_STOP_EVENTS.pop(crawl_id, None)
+        event_q.put(_SENTINEL)
+
+    threading.Thread(target=_crawl_worker, daemon=True, name=f'crawl-{crawl_id}').start()
+
+    def generate():
+        try:
+            while True:
+                try:
+                    item = event_q.get(timeout=15.0)
+                except queue.Empty:
+                    yield ': heartbeat\n\n'
+                    continue
+                if item is _SENTINEL:
+                    break
+                yield item
+        except GeneratorExit:
+            # Client disconnected; background crawl thread keeps running and writing to SQLite.
+            return
 
     return Response(
         stream_with_context(generate()),
@@ -5228,50 +5359,56 @@ def _append_crawl_title_history(name, saved_at, results):
 @app.route('/crawl/save', methods=['POST'])
 def crawl_save():
     body = request.json or {}
+    crawl_id = (body.get('crawl_id') or '').strip()
     name = (body.get('name') or '').strip() or f'crawl-{int(time.time())}'
     results = body.get('results') or []
     inlinks = body.get('inlinks') or {}
     reports = body.get('reports') or {}
+    store = _get_crawl_store()
+    now_ts = int(time.time())
+
+    if crawl_id and not results:
+        existing = store.load_crawl(crawl_id)
+        if not existing:
+            return jsonify({'error': 'Crawl not found'}), 404
+        results = existing.get('results') or []
+        store.update_crawl_meta(
+            crawl_id,
+            name=name,
+            reports=reports or existing.get('reports'),
+            saved_by=(request.remote_addr or 'anon'),
+        )
+        _append_crawl_title_history(name, now_ts, results)
+        return jsonify({'ok': True, 'crawl_id': crawl_id, 'file': crawl_id, 'name': name})
+
     if not results:
         return jsonify({'error': 'No crawl data supplied'}), 400
-    os.makedirs(_CRAWL_FOLDER, exist_ok=True)
-    safe = _re.sub(r'[^A-Za-z0-9._-]', '_', name)[:80]
-    path = os.path.join(_CRAWL_FOLDER, f'{int(time.time())}_{safe}.json')
+
+    import uuid as _uuid
+    cid = crawl_id or f'saved-{now_ts}-{_uuid.uuid4().hex[:6]}'
+    seed = (results[0].get('url') if results else '') or ''
     try:
-        with open(path, 'w') as f:
-            json.dump({
-                'name': name,
-                'saved_at': int(time.time()),
-                'pages': len(results),
-                'seed': (results[0].get('url') if results else ''),
-                'saved_by': (request.remote_addr or 'anon'),
-                'results': results,
-                'inlinks': inlinks,
-                'reports': reports,
-            }, f)
+        if not store.load_crawl(cid):
+            store.create_crawl(cid, seed_url=seed, name=name, status='done', saved_by=(request.remote_addr or 'anon'))
+            for row in results:
+                store.append_page(cid, row)
+            if isinstance(inlinks, dict):
+                for target_u, entries in inlinks.items():
+                    if entries:
+                        store.append_inlinks(cid, target_u, entries)
+        store.update_crawl_meta(
+            cid,
+            name=name,
+            status='done',
+            reports=reports,
+            seed_url=seed,
+            saved_by=(request.remote_addr or 'anon'),
+        )
     except Exception as e:
         return jsonify({'error': f'Save failed: {str(e)[:200]}'}), 500
-    # Permanent title history — append BEFORE the 30-day cleanup so purged
-    # crawls still leave their titles on record forever.
-    _append_crawl_title_history(name, int(time.time()), results)
-    # 30-day cleanup
-    try:
-        cutoff = int(time.time()) - 30 * 86400
-        for fn in os.listdir(_CRAWL_FOLDER):
-            if not fn.endswith('.json'):
-                continue
-            fp = os.path.join(_CRAWL_FOLDER, fn)
-            try:
-                with open(fp) as f:
-                    d = json.load(f)
-            except Exception:
-                continue
-            if (d.get('saved_at') or 0) < cutoff:
-                try: os.remove(fp)
-                except OSError: pass
-    except Exception:
-        pass
-    return jsonify({'ok': True, 'file': os.path.basename(path), 'name': name})
+
+    _append_crawl_title_history(name, now_ts, results)
+    return jsonify({'ok': True, 'crawl_id': cid, 'file': cid, 'name': name})
 
 
 def _all_crawl_folders():
@@ -5296,42 +5433,19 @@ def _ip_name_map():
 
 @app.route('/crawl/list', methods=['GET'])
 def crawl_list():
-    """List ALL saved crawls from the last 30 days, unioning across this
-    tool's dir + any configured extra dirs (read-only) so users see the
-    same list whichever app they open."""
-    cutoff = int(time.time()) - 30 * 86400
+    """List ALL saved crawls from the last 30 days, unioning SQLite store +
+    any configured extra dirs (read-only) so users see the same list."""
     name_map = _ip_name_map()
+    raw_crawls = _get_crawl_store().list_crawls(extra_dirs=_CRAWL_FOLDERS_RO, max_age_days=30)
     out = []
-    seen_files = set()
-    for folder in _all_crawl_folders():
-        if not os.path.isdir(folder): continue
-        source = 'site-crawler' if folder == _CRAWL_FOLDER else 'external'
-        for fn in sorted(os.listdir(folder), reverse=True):
-            if not fn.endswith('.json') or fn in seen_files: continue
-            seen_files.add(fn)
-            path = os.path.join(folder, fn)
-            try:
-                with open(path) as f: d = json.load(f)
-                if (d.get('saved_at') or 0) < cutoff: continue
-                # Cross-tool field reconciliation: site-crawler stores the
-                # IP in 'saved_by'; some external tools store it in
-                # 'user_ip'. Read both, then translate via the optional
-                # name map so the column shows a person's name instead of
-                # a raw IP.
-                raw_ip = d.get('user_ip') or d.get('saved_by') or ''
-                saved_by = name_map.get(raw_ip, '') or raw_ip or 'unknown'
-                out.append({
-                    'file': fn,
-                    'name': d.get('name', fn),
-                    'saved_at': d.get('saved_at'),
-                    'pages': d.get('pages', 0),
-                    'seed': d.get('seed', ''),
-                    'saved_by': saved_by,
-                    'source': source,
-                })
-            except Exception:
-                continue
-    out.sort(key=lambda r: r.get('saved_at') or 0, reverse=True)
+    for c in raw_crawls:
+        raw_ip = c.get('saved_by') or ''
+        saved_by = name_map.get(raw_ip, '') or raw_ip or 'unknown'
+        item = dict(c)
+        item['saved_by'] = saved_by
+        if 'file' not in item:
+            item['file'] = item.get('crawl_id', '')
+        out.append(item)
     return jsonify({'crawls': out})
 
 
@@ -5345,10 +5459,23 @@ def _find_crawl_path(fn):
 
 @app.route('/crawl/load', methods=['GET'])
 def crawl_load():
-    fn = request.args.get('file', '')
-    if not fn or '/' in fn or '\\' in fn or not fn.endswith('.json'):
+    cid = (request.args.get('crawl_id') or request.args.get('file') or '').strip()
+    if not cid or '/' in cid or '\\' in cid:
         return jsonify({'error': 'Invalid file'}), 400
-    path = _find_crawl_path(fn)
+    d = _get_crawl_store().load_crawl(cid, extra_dirs=_CRAWL_FOLDERS_RO)
+    if d is not None:
+        return jsonify({
+            'crawl_id': d.get('crawl_id', cid),
+            'results': d.get('results', []),
+            'inlinks': d.get('inlinks', {}),
+            'reports': d.get('reports', {}),
+            'name': d.get('name', ''),
+            'seed': d.get('seed', ''),
+            'saved_at': d.get('saved_at'),
+        })
+    if not cid.endswith('.json'):
+        return jsonify({'error': 'Not found'}), 404
+    path = _find_crawl_path(cid)
     if not path:
         return jsonify({'error': 'Not found'}), 404
     try:
@@ -5367,16 +5494,21 @@ def crawl_load():
 
 @app.route('/crawl/delete', methods=['POST'])
 def crawl_delete():
-    fn = (request.json or {}).get('file', '')
-    if not fn or '/' in fn or '\\' in fn or not fn.endswith('.json'):
+    body = request.json or {}
+    cid = (body.get('crawl_id') or body.get('file') or '').strip()
+    if not cid or '/' in cid or '\\' in cid:
         return jsonify({'error': 'Invalid file'}), 400
+    if _get_crawl_store().delete_crawl(cid):
+        return jsonify({'ok': True})
+    if not cid.endswith('.json'):
+        return jsonify({'error': 'Not found'}), 404
     # Only crawls this app saved. The extra folders in
     # SITE_CRAWLER_EXTRA_CRAWL_DIRS belong to other tools and are read-only
     # here, but the lookup searched them too, so the delete button on an
     # "external" crawl removed the other tool's file.
-    path = os.path.join(_CRAWL_FOLDER, fn)
+    path = os.path.join(_CRAWL_FOLDER, cid)
     if not os.path.exists(path):
-        if _find_crawl_path(fn):
+        if _find_crawl_path(cid):
             return jsonify({'error': 'This crawl belongs to another tool and is read-only here.'}), 403
         return jsonify({'error': 'Not found'}), 404
     try:
@@ -5691,6 +5823,13 @@ def export_crawl_xlsx():
     data = request.json or {}
     results = data.get('results', [])
     domain = data.get('domain', 'site')
+    crawl_id = (data.get('crawl_id') or '').strip()
+    if crawl_id and not results:
+        loaded = _get_crawl_store().load_crawl(crawl_id)
+        if loaded:
+            results = loaded.get('results') or []
+            if domain == 'site' and loaded.get('seed'):
+                domain = loaded.get('seed')
 
     def _put(sheet, row, col, value):
         """Write a cell from crawled data. Control characters are dropped:
@@ -5869,6 +6008,13 @@ def export_crawl_sitemap():
     data = request.json or {}
     results = data.get('results', [])
     domain = (data.get('domain') or '').strip()
+    crawl_id = (data.get('crawl_id') or '').strip()
+    if crawl_id and not results:
+        loaded = _get_crawl_store().load_crawl(crawl_id)
+        if loaded:
+            results = loaded.get('results') or []
+            if not domain and loaded.get('seed'):
+                domain = loaded.get('seed')
 
     if not results:
         return json.dumps({'error': 'No results to export'}), 400
@@ -5967,5 +6113,34 @@ def export_crawl_sitemap():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5002, debug=False, threaded=True)
+    import argparse
+    _parser = argparse.ArgumentParser(description='Open SEO Crawler local server')
+    _parser.add_argument('--lan', action='store_true', help='Bind 0.0.0.0 instead of 127.0.0.1')
+    _parser.add_argument('--port', type=int, default=None, help='Port override')
+    _args, _unknown = _parser.parse_known_args()
+
+    _bump_nofile_limit()
+    _LAN_MODE = bool(_args.lan or os.environ.get('OSC_LAN', '').strip() in ('1', 'true', 'yes'))
+    _bind_host = '0.0.0.0' if _LAN_MODE else '127.0.0.1'
+    _preferred = [_args.port] if _args.port else None
+    _SERVER_PORT = local_bridge.pick_free_port(preferred=_preferred, host=_bind_host, persist=True)
+    _token = local_bridge.register_bridge_hooks(app, port=_SERVER_PORT, lan_mode=_LAN_MODE)
+
+    def _on_signal(signum, frame):
+        app.logger.info(f"[server] Received signal {signum}, shutting down...")
+        cleanup_runtime()
+        sys.exit(0)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_signal)
+        except Exception:
+            pass
+
+    app.logger.info(f"[server] Listening on http://{_bind_host}:{_SERVER_PORT} (lan={_LAN_MODE})")
+    try:
+        from waitress import serve as _waitress_serve
+        _waitress_serve(app, host=_bind_host, port=_SERVER_PORT, threads=16)
+    except ImportError:
+        app.run(host=_bind_host, port=_SERVER_PORT, debug=False, threaded=True)
 

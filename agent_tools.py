@@ -34,6 +34,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 VERSION = '1.1.0'
 DEFAULT_URL = 'http://127.0.0.1:5002'
+_CRAWL_FOLDER = os.path.expanduser('~/.site-crawler-crawls')
 
 # The browser's defaults (templates/index.html), so a crawl started from here
 # behaves the way the same crawl started from the page would.
@@ -70,14 +71,41 @@ class ToolError(Exception):
 
 # ── talking to the crawler app ────────────────────────────────────────────────
 
+def _read_bridge_file(name):
+    try:
+        with open(os.path.join(_CRAWL_FOLDER, name), 'r', encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def read_agent_port():
+    """Return the port persisted by the local bridge (.agent-port), or None."""
+    raw = _read_bridge_file('.agent-port')
+    if raw.isdigit():
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    return None
+
+
+def read_agent_token():
+    """Return the pairing token from OSC_TOKEN or ~/.site-crawler-crawls/.agent-token."""
+    env_tok = (os.environ.get('OSC_TOKEN') or '').strip()
+    if env_tok:
+        return env_tok
+    return _read_bridge_file('.agent-token')
+
+
 def base_url():
-    """The crawler's address. A blank value, or a settings placeholder an app
-    passed through unfilled (${...}), means the default; host:port gets http://."""
+    """The crawler's address. Uses OSC_URL if set, else ~/.site-crawler-crawls/.agent-port,
+    else DEFAULT_URL (http://127.0.0.1:5002)."""
     v = (os.environ.get('OSC_URL') or '').strip()
     if v and '${' not in v and not re.match(r'^https?://', v, re.I) and re.match(r'^[\w.-]+(:\d+)?(/.*)?$', v):
         v = 'http://' + v
     if not re.match(r'^https?://[^\s/]+', v, re.I) or '${' in v:
-        v = DEFAULT_URL
+        port = read_agent_port()
+        v = f'http://127.0.0.1:{port}' if port else DEFAULT_URL
     return v.rstrip('/')
 
 
@@ -93,6 +121,9 @@ def _request(method, path, body=None, params=None, timeout=120):
         url += '?' + urllib.parse.urlencode(params)
     data = None
     headers = {'Accept': 'application/json'}
+    token = read_agent_token()
+    if token:
+        headers['X-OSC-Token'] = token
     if body is not None:
         data = json.dumps(body).encode('utf-8')
         headers['Content-Type'] = 'application/json'
@@ -155,7 +186,7 @@ def mcp_setup(crawler_url=None):
         if os.path.exists(alt):
             py = alt
     server = os.path.join(here, 'mcp_server.py')
-    url = (crawler_url or DEFAULT_URL).rstrip('/')
+    url = (crawler_url or base_url()).rstrip('/')
     entry = {'command': py, 'args': [server]}
     if url != DEFAULT_URL:
         entry['env'] = {'OSC_URL': url}

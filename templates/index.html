@@ -8,7 +8,7 @@
        Inline SVG data-URI keeps it a single round-trip with no static
        file to ship. Modern browsers support type=image/svg+xml here. -->
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a5bc4'/%3E%3Ccircle cx='13.5' cy='13.5' r='5.5' fill='none' stroke='white' stroke-width='2.4'/%3E%3Cline x1='17.8' y1='17.8' x2='24' y2='24' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3Ccircle cx='13.5' cy='13.5' r='1.4' fill='white'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v={{ v }}">
+  <link rel="stylesheet" href="./static/style.css">
 </head>
 <body>
   <header class="topbar">
@@ -30,7 +30,11 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.45 20.45h-3.56v-5.57c0-1.33-.03-3.04-1.85-3.04-1.85 0-2.14 1.45-2.14 2.94v5.67H9.35V9h3.41v1.56h.05c.48-.9 1.64-1.85 3.37-1.85 3.6 0 4.27 2.37 4.27 5.46v6.28zM5.34 7.43a2.06 2.06 0 1 1 0-4.13 2.06 2.06 0 0 1 0 4.13zM7.12 20.45H3.56V9h3.56v11.45zM22.22 0H1.77C.79 0 0 .77 0 1.73v20.54C0 23.23.79 24 1.77 24h20.45c.98 0 1.78-.77 1.78-1.73V1.73C24 .77 23.2 0 22.22 0z"/></svg>
         by Puneet Singh
       </a>
-      <span id="build-version" class="build-badge" title="Installed build. Click to check for updates." onclick="versionBadgeClick()">v {{ build_sha }}</span>
+      <span id="build-version" class="build-badge" title="Installed build. Click to check for updates." onclick="versionBadgeClick()">v —</span>
+      <button id="agent-status-btn" type="button" class="topbar-btn" onclick="openAgentPairModal()" title="Local crawler agent connection status. Click to configure port or pairing token." style="display:inline-flex;align-items:center;gap:6px;">
+        <span id="agent-status-dot" style="width:8px;height:8px;border-radius:50%;background:#94a3b8;display:inline-block;flex-shrink:0;"></span>
+        <span id="agent-status-label">Connecting…</span>
+      </button>
     </div>
     <!-- Global exports — sit in the topbar (not per-view header) because they
          always export the whole crawl, regardless of which tab the user is on.
@@ -102,25 +106,23 @@
         icon.innerHTML = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
       }
       // Update check: compare local short SHA with GitHub master HEAD.
-      // Cached for 1h in localStorage so we don't hit GitHub on every
-      // page load. Silent on failure — never block the UI.
-      (async () => {
+      // Called after the local agent connects and /version provides the SHA.
+      // Cached in localStorage so we don't hit GitHub on every page load.
+      window.scCheckBuildVersion = async function(localSha) {
         const badge = document.getElementById('build-version');
         if (!badge) return;
-        const local = (badge.textContent || '').replace(/^v\s*/, '').trim();
-        if (!local || local === 'dev') return;
+        const local = String(localSha || '').replace(/^v\s*/, '').trim();
+        if (!local) return;
+        badge.textContent = 'v ' + local;
+        window._scBuildLocal = local;
+        if (local === 'dev') return;
         const ck = 'sc_remote_sha_v2';  // bumped from v1 — old key may have stale remote
-        // Cache the remote SHA scoped to a known LOCAL SHA so that the
-        // moment the local build advances (dev pushes a commit, restarts),
-        // we re-fetch instead of comparing against a stale cached remote.
-        // Otherwise restarting to a NEW local SHA keeps showing "update
-        // available" until the 1h cache expires.
         const cache = JSON.parse(localStorage.getItem(ck) || '{}');
         const cacheFresh = (Date.now() - (cache.t || 0) < 600 * 1000) && cache.local === local;
         let remote = cacheFresh ? cache.sha : null;
         if (!remote) {
           try {
-            const r = await fetch('https://api.github.com/repos/puneetindersingh/open-seo-crawler/commits/master', { headers: { 'Accept': 'application/vnd.github+json' } });
+            const r = await fetch('https://api.github.com/repos/imharshkumargupta/seoaudit/commits/master', { headers: { 'Accept': 'application/vnd.github+json' } });
             if (r.ok) {
               const d = await r.json();
               remote = (d.sha || '').slice(0, 7);
@@ -128,7 +130,6 @@
             }
           } catch {}
         }
-        window._scBuildLocal = local;
         window._scBuildRemote = remote;
         // Prefix match: git can print a longer short SHA than GitHub's 7 chars.
         const sameBuild = (a, b) => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
@@ -140,8 +141,14 @@
           badge.style.fontWeight = '700';
           badge.title = `Update available: running ${local}, latest is ${remote}. Click to update.`;
           badge.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>Update now`;
+        } else {
+          badge.style.color = '';
+          badge.style.background = '';
+          badge.style.border = '';
+          badge.style.fontWeight = '';
+          badge.title = 'Installed build. Click to check for updates.';
         }
-      })();
+      };
     });
     // Click handler: one-click pull + restart + page reload.
     //   1. POST /update         (fast-forward to origin/master)
@@ -150,9 +157,14 @@
     // If already up to date, just say so. Never link out to the source
     // repo (users shouldn't have to leave the app to check for updates).
     async function versionBadgeClick() {
+      const _fetch = window.agentFetch || fetch;
       const local = window._scBuildLocal || '';
       const remote = window._scBuildRemote || '';
       const same = window._scSameBuild || ((a, b) => a === b);
+      if (!local) {
+        if (typeof openAgentPairModal === 'function') openAgentPairModal();
+        return;
+      }
       if (!remote || same(remote, local) || local === 'dev') {
         const badge = document.getElementById('build-version');
         if (badge) {
@@ -170,20 +182,20 @@
       };
       setBadge('Pulling…', 'var(--accent)');
       try {
-        const r = await fetch('/update', { method: 'POST' });
+        const r = await _fetch('/update', { method: 'POST' });
         const d = await r.json();
         if (!d.ok) { alert('Update failed:\n\n' + d.error); setBadge('Update now', '#f59e0b'); return; }
         if (!d.changed) { setBadge('Up to date ✓'); badge.style.background = ''; badge.style.color = 'var(--text-muted)'; setTimeout(() => setBadge('v ' + local), 1400); return; }
         setBadge('Restarting…', 'var(--accent)');
         // Fire-and-forget restart; the response may not flush because
         // the server kills itself, so don't await indefinitely.
-        try { await Promise.race([fetch('/restart', { method: 'POST' }), new Promise(r => setTimeout(r, 1500))]); } catch {}
+        try { await Promise.race([_fetch('/restart', { method: 'POST' }), new Promise(r => setTimeout(r, 1500))]); } catch {}
         // Poll /version until the new SHA appears (server is back up).
         const start = Date.now();
         while (Date.now() - start < 45000) {
           await new Promise(r => setTimeout(r, 1000));
           try {
-            const vr = await fetch('/version', { cache: 'no-store' });
+            const vr = await _fetch('/version', { cache: 'no-store' });
             if (vr.ok) {
               const vd = await vr.json();
               if (vd.sha && vd.sha === d.after) {
@@ -601,6 +613,43 @@
     </div>
   </div>
 
-  <script src="/static/script.js?v={{ v }}"></script>
+  <!-- Local Agent pairing modal -->
+  <div id="agent-pair-modal" style="position:fixed;inset:0;background:rgba(15,23,42,0.55);z-index:10001;display:none;align-items:center;justify-content:center;padding:20px;" onclick="if(event.target===this)closeAgentPairModal()">
+    <div style="background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);border-radius:10px;width:min(460px,96vw);overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,0.45);font-size:13px;">
+      <div style="display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid var(--border,#e2e8f0);background:var(--surface2,#f8fafc);">
+        <span style="font-weight:700;flex:1;">Local Crawler Agent</span>
+        <button type="button" onclick="closeAgentPairModal()" style="background:none;border:none;color:var(--text-muted,#64748b);cursor:pointer;font-size:20px;line-height:1;">×</button>
+      </div>
+      <div style="padding:16px 18px;display:flex;flex-direction:column;gap:12px;">
+        <div id="agent-pair-status-msg" style="padding:8px 12px;border-radius:6px;background:var(--surface2,#f8fafc);border:1px solid var(--border,#e2e8f0);font-size:12px;color:var(--text-muted,#64748b);">
+          Checking local agent…
+        </div>
+        <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;">
+          Paste pairing link or #pair=port:token (optional)
+          <input type="text" id="agent-pair-uri" placeholder="e.g. #pair=5002:your-token" oninput="parseAgentPairInput(this.value)" style="padding:7px 10px;border:1px solid var(--border,#cbd5e1);border-radius:6px;background:var(--bg,#fff);color:var(--text);font-size:12px;font-family:'SF Mono','Menlo',monospace;" autocomplete="off" spellcheck="false" />
+        </label>
+        <div style="display:grid;grid-template-columns:110px 1fr;gap:10px;">
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;">
+            Port
+            <input type="number" id="agent-pair-port" value="5002" min="1" max="65535" style="padding:7px 10px;border:1px solid var(--border,#cbd5e1);border-radius:6px;background:var(--bg,#fff);color:var(--text);font-size:12px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;">
+            Pairing Token (X-OSC-Token)
+            <input type="password" id="agent-pair-token" placeholder="From ~/.site-crawler-crawls/.agent-token" style="padding:7px 10px;border:1px solid var(--border,#cbd5e1);border-radius:6px;background:var(--bg,#fff);color:var(--text);font-size:12px;font-family:'SF Mono','Menlo',monospace;" autocomplete="off" spellcheck="false" />
+          </label>
+        </div>
+        <div style="font-size:11px;color:var(--text-muted,#64748b);line-height:1.45;">
+          Crawling runs locally on your computer. Start the local agent and open its pairing URL, or enter the port and token from <code>~/.site-crawler-crawls/.agent-token</code>.
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:4px;">
+          <button type="button" onclick="clearAgentPairing()" class="btn btn-sm" style="margin-right:auto;">Clear</button>
+          <button type="button" onclick="probeLocalAgent(true)" class="btn btn-sm">Auto-detect</button>
+          <button type="button" onclick="saveAgentPairing()" class="btn btn-sm btn-primary" style="background:var(--accent);color:#fff;border:none;padding:6px 14px;border-radius:6px;font-weight:600;cursor:pointer;">Connect</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./static/script.js"></script>
 </body>
 </html>
