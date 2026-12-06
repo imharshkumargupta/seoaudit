@@ -4597,7 +4597,7 @@ def crawl_site():
             recorded = {r.get('url') for r in results if r.get('url')}
             queued_exact = set(resumed_state.get('queued_exact') or ()) | recorded | {u for u, _d in queue}
             slash_probes = set(resumed_state.get('slash_probes') or ())
-            yield f"data: {json.dumps({'type': 'resumed', 'previous_pages': len(results), 'queued': len(queue), 'errors': errors})}\n\n"
+            _emit({'type': 'resumed', 'previous_pages': len(results), 'queued': len(queue), 'errors': errors})
         else:
             queue = deque()
             _seed_norm = _normalize_crawl_url(seed_url)
