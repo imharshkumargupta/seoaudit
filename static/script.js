@@ -1510,6 +1510,7 @@ function startCrawl(opts) {
   // Mirror to the new topbar buttons (global, not per-view).
   { const _t = document.getElementById('topbar-export-sitemap'); if (_t) _t.style.display = 'none'; }
   { const _t = document.getElementById('topbar-export-xlsx'); if (_t) _t.style.display = 'none'; }
+  { const _t = document.getElementById('topbar-export-json'); if (_t) _t.style.display = 'none'; }
   { const _vBtn = document.getElementById('crawler-export-view-btn'); if (_vBtn) _vBtn.style.display = 'none'; }
   if (!resumeFromId) {
     document.getElementById('crawler-tbody').innerHTML = '';
@@ -6030,6 +6031,8 @@ function crawlFinished() {
     if (_t1) _t1.style.display = 'inline-flex';
     const _t2 = document.getElementById('topbar-export-xlsx');
     if (_t2) _t2.style.display = 'inline-flex';
+    const _t3 = document.getElementById('topbar-export-json');
+    if (_t3) _t3.style.display = 'inline-flex';
   }
   // Sitemap analysis is opt-in via the 'Sitemap analysis' checkbox.
   if (Array.isArray(crawlerResults) && crawlerResults.length) {
@@ -6862,51 +6865,143 @@ function _scHideSavedCrawlNotice() {
   if (el) el.style.display = 'none';
 }
 
+function _scApplyLoadedCrawl(d, opts) {
+  opts = opts || {};
+  const file = opts.file || '';
+  const displayName = d.name || opts.sourceLabel || d.seed || 'crawl';
+  const savedAt = d.saved_at || (d.exported_at ? Math.floor(Date.parse(d.exported_at) / 1000) : null);
+  _scResetPerCrawlState();
+  crawlerDataCrawlId = d.crawl_id || null;
+  crawlerResults = d.results || [];
+  crawlerInlinks = d.inlinks || {};
+  window.crawlerReports = d.reports || {};
+  // Bring back the sitemap and near-duplicate views a saved crawl carries.
+  if (window.crawlerReports.sitemap && window.crawlerReports.sitemap.reports) {
+    crawlerSitemap = window.crawlerReports.sitemap;
+    _scShowSitemapCats(crawlerSitemap);
+  }
+  if (window.crawlerReports.near_dup) _scShowNearDup(window.crawlerReports.near_dup.pairs, window.crawlerReports.near_dup.stats);
+  const urlField = document.getElementById('crawler-url');
+  if (urlField && (d.seed || d.name)) urlField.value = d.seed || d.name;
+  setTimeout(() => {
+    const empty = document.getElementById('crawler-empty');
+    const results = document.getElementById('crawler-results');
+    const sidebar = document.getElementById('issues-sidebar');
+    const stats = document.getElementById('crawler-stats');
+    if (empty) empty.style.display = 'none';
+    if (results) results.style.display = '';
+    if (sidebar) sidebar.style.display = '';
+    if (stats) stats.style.display = 'grid';
+    scSetSettingsCollapsed(true);
+    const tbody = document.getElementById('crawler-tbody');
+    if (tbody) tbody.innerHTML = '';
+    crawlerResults.forEach(r => { try { renderRow(r); } catch(e){} });
+    const csCrawled = document.getElementById('cs-crawled');
+    if (csCrawled) csCrawled.textContent = String(crawlerResults.length);
+    const post = document.getElementById('crawler-post-crawl-actions');
+    if (post) post.style.display = 'flex';
+    { const _t = document.getElementById('topbar-export-sitemap'); if (_t && crawlerResults.length) _t.style.display = 'inline-flex'; }
+    { const _t = document.getElementById('topbar-export-xlsx'); if (_t && crawlerResults.length) _t.style.display = 'inline-flex'; }
+    { const _t = document.getElementById('topbar-export-json'); if (_t && crawlerResults.length) _t.style.display = 'inline-flex'; }
+    if (typeof updateCounts === 'function') updateCounts();
+    // Default to Summary on load so users see what needs fixing
+    // immediately, not an opaque 500-row table.
+    if (typeof window.selectCategory === 'function') window.selectCategory('__summary');
+    _scShowSavedCrawlNotice(file, displayName, isFinite(savedAt) ? savedAt : null);
+    showToast(`Loaded "${displayName}" · ${crawlerResults.length} pages`, 'success');
+    closeCrawlLoader();
+  }, 120);
+}
+
 function loadSavedCrawl(file) {
   agentFetch('/crawl/load?file=' + encodeURIComponent(file)).then(r => r.json()).then(d => {
     if (d.error) { showToast('Load failed: ' + d.error, 'error'); return; }
-    _scResetPerCrawlState();
-    crawlerDataCrawlId = d.crawl_id || null;
-    crawlerResults = d.results || [];
-    crawlerInlinks = d.inlinks || {};
-    window.crawlerReports = d.reports || {};
-    // Bring back the sitemap and near-duplicate views a saved crawl carries.
-    if (window.crawlerReports.sitemap && window.crawlerReports.sitemap.reports) {
-      crawlerSitemap = window.crawlerReports.sitemap;
-      _scShowSitemapCats(crawlerSitemap);
-    }
-    if (window.crawlerReports.near_dup) _scShowNearDup(window.crawlerReports.near_dup.pairs, window.crawlerReports.near_dup.stats);
-    const urlField = document.getElementById('crawler-url');
-    if (urlField && (d.seed || d.name)) urlField.value = d.seed || d.name;
-    setTimeout(() => {
-      const empty = document.getElementById('crawler-empty');
-      const results = document.getElementById('crawler-results');
-      const sidebar = document.getElementById('issues-sidebar');
-      const stats = document.getElementById('crawler-stats');
-      if (empty) empty.style.display = 'none';
-      if (results) results.style.display = '';
-      if (sidebar) sidebar.style.display = '';
-      if (stats) stats.style.display = 'grid';
-      scSetSettingsCollapsed(true);
-      const tbody = document.getElementById('crawler-tbody');
-      if (tbody) tbody.innerHTML = '';
-      crawlerResults.forEach(r => { try { renderRow(r); } catch(e){} });
-      const csCrawled = document.getElementById('cs-crawled');
-      if (csCrawled) csCrawled.textContent = String(crawlerResults.length);
-      const post = document.getElementById('crawler-post-crawl-actions');
-      if (post) post.style.display = 'flex';
-      { const _t = document.getElementById('topbar-export-sitemap'); if (_t && crawlerResults.length) _t.style.display = 'inline-flex'; }
-      { const _t = document.getElementById('topbar-export-xlsx'); if (_t && crawlerResults.length) _t.style.display = 'inline-flex'; }
-      if (typeof updateCounts === 'function') updateCounts();
-      // Default to Summary on load so users see what needs fixing
-      // immediately, not an opaque 500-row table.
-      if (typeof window.selectCategory === 'function') window.selectCategory('__summary');
-      _scShowSavedCrawlNotice(file, d.name, d.saved_at);
-      showToast(`Loaded "${d.name}" · ${crawlerResults.length} pages`, 'success');
-      closeCrawlLoader();
-    }, 120);
+    _scApplyLoadedCrawl(d, { file });
   }).catch(e => showToast('Load failed: ' + e.message, 'error'));
 }
+
+async function downloadCrawlFile() {
+  if (!Array.isArray(crawlerResults) || !crawlerResults.length) {
+    showToast('Nothing to download yet: run or load a crawl first.', 'error');
+    return;
+  }
+  let seed = '';
+  try { seed = crawlerResults[0].url || ''; } catch {}
+  let host = '';
+  try { host = new URL(seed).hostname.replace(/^www\./, ''); } catch {
+    host = (seed || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  }
+  const payload = {
+    format: 'osc-crawl-v1',
+    crawl_id: crawlerDataCrawlId || null,
+    seed,
+    name: host || 'crawl',
+    exported_at: new Date().toISOString(),
+    results: crawlerResults,
+    inlinks: crawlerInlinks || {},
+    reports: typeof _scReportsForSave === 'function' ? _scReportsForSave() : (window.crawlerReports || {}),
+  };
+  try {
+    const jsonStr = JSON.stringify(payload);
+    let blob;
+    let ext;
+    if (typeof CompressionStream !== 'undefined') {
+      const compressedStream = new Blob([jsonStr], { type: 'application/json' })
+        .stream()
+        .pipeThrough(new CompressionStream('gzip'));
+      blob = await new Response(compressedStream, { headers: { 'Content-Type': 'application/gzip' } }).blob();
+      ext = 'json.gz';
+    } else {
+      blob = new Blob([jsonStr], { type: 'application/json' });
+      ext = 'json';
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = _scExportFilename('crawl', host || 'site', ext);
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showToast(`Downloaded ${a.download}`, 'success');
+  } catch (e) {
+    showToast('Download failed: ' + (e && e.message ? e.message : 'unknown error'), 'error');
+  }
+}
+window.downloadCrawlFile = downloadCrawlFile;
+
+function triggerCrawlFileUpload() {
+  const inp = document.getElementById('crawl-file-upload-input');
+  if (!inp) return;
+  inp.value = '';
+  inp.click();
+}
+window.triggerCrawlFileUpload = triggerCrawlFileUpload;
+
+async function handleCrawlFileUpload(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+    let text;
+    if (isGzip) {
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('This browser does not support gzip decompression. Upload an uncompressed .json file.');
+      }
+      const decompressed = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+      text = await new Response(decompressed).text();
+    } else {
+      text = new TextDecoder().decode(bytes);
+    }
+    const d = JSON.parse(text);
+    if (!d || typeof d !== 'object' || !Array.isArray(d.results)) {
+      throw new Error('Invalid crawl file: missing results array.');
+    }
+    _scApplyLoadedCrawl(d, { sourceLabel: file.name });
+  } catch (e) {
+    showToast('Upload failed: ' + (e && e.message ? e.message : 'invalid crawl file'), 'error');
+  }
+}
+window.handleCrawlFileUpload = handleCrawlFileUpload;
 
 function deleteSavedCrawl(file) {
   if (!confirm('Delete this saved crawl?')) return;

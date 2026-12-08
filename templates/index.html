@@ -51,6 +51,10 @@
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
       <span>.xlsx</span>
     </button>
+    <button id="topbar-export-json" type="button" onclick="downloadCrawlFile()" title="Download this crawl as a portable .json.gz file (can be re-opened later without a local agent)" class="topbar-btn" style="display:none;">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      <span>.json.gz</span>
+    </button>
     <button id="topbar-export-ai" type="button" onclick="openAiExport()" title="Paste a brief of this crawl into an AI chat, or connect an AI app to the crawler over MCP" class="topbar-btn">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/></svg>
       <span>Use with AI</span>
@@ -322,9 +326,13 @@
       <div class="actions" style="display:flex;flex-direction:column;gap:6px;align-items:stretch;">
         <button id="crawler-start-btn" onclick="startCrawl()" style="width:100%;">Start crawl</button>
         <button id="crawler-stop-btn" onclick="stopCrawl()" style="display:none;width:100%;">Stop</button>
-        <button id="crawler-load-btn" type="button" onclick="openCrawlLoader()" class="btn" style="width:100%;height:32px;" title="Open a saved crawl">Load saved</button>
+        <div style="display:flex;gap:6px;">
+          <button id="crawler-load-btn" type="button" onclick="openCrawlLoader()" class="btn" style="flex:1;height:32px;" title="Open a saved crawl">Load saved</button>
+          <button id="crawler-upload-btn" type="button" onclick="triggerCrawlFileUpload()" class="btn" style="flex:1;height:32px;" title="Upload a .json or .json.gz crawl file">Upload crawl file</button>
+        </div>
         <div id="crawler-post-crawl-actions" style="display:none;flex-direction:column;gap:6px;">
           <button id="crawler-save-btn" type="button" onclick="saveCurrentCrawl()" class="btn" style="width:100%;height:32px;" title="Save the current crawl (auto-saved by default, use this to rename)">Save crawl</button>
+          <button id="crawler-download-btn" type="button" onclick="downloadCrawlFile()" class="btn" style="width:100%;height:32px;" title="Download a portable .json.gz crawl file">Download crawl (.json.gz)</button>
           <button id="crawler-compare-btn" type="button" onclick="openCompareCrawlsPicker()" class="btn" style="width:100%;height:32px;" title="Pick a saved crawl to diff against the current crawl">Compare crawls</button>
         </div>
       </div>
@@ -442,6 +450,7 @@
         <p class="ce-sub">Enter a URL and press <strong>Start crawl</strong>. Every internal page is checked: titles, meta descriptions, headings, canonicals, broken links, thin and duplicate content, redirects, schema, and whether Google and the AI crawlers can read it.</p>
         <div class="ce-actions">
           <button type="button" class="btn" onclick="openCrawlLoader()">Load a saved crawl</button>
+          <button type="button" class="btn" onclick="triggerCrawlFileUpload()">Upload crawl file</button>
           <button type="button" class="btn" onclick="openAiExport('connect')">Connect an AI app</button>
         </div>
       </div>
@@ -607,6 +616,7 @@
     <div style="background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);border-radius:10px;width:min(1000px,98vw);max-height:82vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,0.45);">
       <div style="display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid var(--border,#e2e8f0);background:var(--surface2,#f8fafc);">
         <div style="font-weight:700;font-size:13px;flex:1;">Saved crawls</div>
+        <button type="button" class="btn btn-sm" onclick="triggerCrawlFileUpload()" title="Open a .json or .json.gz crawl file from disk">Upload crawl file</button>
         <button type="button" onclick="closeCrawlLoader()" style="background:none;border:none;color:var(--text-muted,#64748b);cursor:pointer;font-size:22px;line-height:1;">×</button>
       </div>
       <div id="crawl-loader-body" style="flex:1;overflow:auto;min-height:0;"></div>
@@ -650,6 +660,7 @@
     </div>
   </div>
 
+  <input type="file" id="crawl-file-upload-input" accept=".json,.gz,application/json,application/gzip" style="display:none" onchange="handleCrawlFileUpload(this)" />
   <script src="./static/script.js"></script>
 </body>
 </html>
